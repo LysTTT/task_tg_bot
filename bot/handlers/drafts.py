@@ -62,7 +62,15 @@ async def prepare_draft(
     try:
         draft = await parse_task(settings, datetime.now(zone), user.timezone, text=text)
     except (ClientError, TimeoutError, ValueError, KeyError, IndexError, TypeError):
-        await message.answer("Не удалось разобрать сообщение. Попробуй отправить его ещё раз чуть позже.")
+        nonce = uuid4().hex
+        await state.update_data(ai_task={
+            "nonce": nonce, "expires": time() + DRAFT_LIFETIME,
+            "text": text, "from_voice": from_voice,
+        })
+        await message.answer(
+            "Не удалось разобрать сообщение. Текст сохранён на 15 минут, попробуй ещё раз.",
+            reply_markup=buttons("retry_ai", nonce, "Повторить разбор"),
+        )
         return
     await state.update_data(ai_input=None, ai_task={})
     if draft.kind == "not_task":
@@ -166,6 +174,24 @@ async def draft_voice(
     await prepare_draft(
         callback.message, settings, state, session_factory,
         user_id=callback.from_user.id, text=text, from_voice=True,
+    )
+
+
+@router.callback_query(F.data.startswith("retry_ai:"))
+async def retry(
+    callback: CallbackQuery, settings: BotSettings, state: FSMContext,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    data = await pending(callback, state)
+    if data is None:
+        return
+    if not isinstance(callback.message, Message) or not data.get("text"):
+        await callback.answer("Отправь задачу заново.", show_alert=True)
+        return
+    await callback.answer("Повторяю разбор.")
+    await prepare_draft(
+        callback.message, settings, state, session_factory,
+        user_id=callback.from_user.id, text=data["text"], from_voice=data.get("from_voice", False),
     )
 
 

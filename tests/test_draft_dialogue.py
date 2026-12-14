@@ -45,3 +45,24 @@ async def test_unclear_deadline_invalidates_old_card_and_keeps_question(monkeypa
     assert data["ai_task"] == {}
     assert data["ai_input"]["text"] == "Купить хлеб позже"
     assert data["ai_input"]["expires"] > time()
+
+
+@pytest.mark.asyncio
+async def test_failed_parse_retains_input_for_retry(monkeypatch):
+    from unittest.mock import MagicMock
+    from core.services.gemini import TaskDraft
+
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=1, chat_id=1, user_id=1))
+    monkeypatch.setattr(drafts, "get_user", AsyncMock(return_value=SimpleNamespace(timezone="Europe/Moscow")))
+    parse = AsyncMock(side_effect=[TimeoutError(), TaskDraft(kind="task", title="Купить хлеб", due_at=None)])
+    monkeypatch.setattr(drafts, "parse_task", parse)
+    message = SimpleNamespace(answer=AsyncMock())
+    sessions = MagicMock()
+    await drafts.prepare_draft(message, None, state, sessions, user_id=1, text="Купить хлеб")
+    saved = (await state.get_data())["ai_task"]
+    assert saved["text"] == "Купить хлеб"
+    assert message.answer.await_args.kwargs["reply_markup"].inline_keyboard[0][0].text == "Повторить разбор"
+    await drafts.prepare_draft(message, None, state, sessions, user_id=1, text=saved["text"])
+    saved = (await state.get_data())["ai_task"]
+    assert "draft" in saved
+    assert "text" not in saved
