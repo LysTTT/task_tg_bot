@@ -513,3 +513,99 @@ async def test_llm_request_metadata_is_recorded_and_erased_with_profile(sessions
         ]
         await delete_user(session, 1001)
         assert await session.scalar(select(func.count()).select_from(LlmRequest)) == 0
+
+
+@pytest.mark.asyncio
+async def test_search_enforces_owner_dates_status_and_literal_terms(sessions):
+    from core.services.search import SearchFilters, find_tasks
+    from zoneinfo import ZoneInfo
+
+    zone = ZoneInfo("Asia/Tokyo")
+    start = datetime(2026, 12, 15, tzinfo=zone)
+    end = datetime(2026, 12, 16, tzinfo=zone)
+    now = datetime(2026, 12, 15, 12, tzinfo=zone)
+    async with sessions.begin() as session:
+        await upsert_user(session, telegram_id=1001, first_name="Анна", username=None)
+        await upsert_user(session, telegram_id=1002, first_name="Иван", username=None)
+        match = await create_task(session, user_id=1001, title="Проверить документы", due_at=start)
+        match_id = match.id
+        await create_task(session, user_id=1002, title="Проверить документы", due_at=start)
+        await create_task(session, user_id=1001, title="Документы следующего дня", due_at=end)
+        closed = await create_task(session, user_id=1001, title="Сдать документы", due_at=start)
+        closed.status = TaskStatus.COMPLETED
+        no_date = await create_task(session, user_id=1001, title="Документы без срока")
+        no_date_id = no_date.id
+        literal = await create_task(session, user_id=1001, title="Скидка 100%")
+        literal_id = literal.id
+    filters = SearchFilters(kind="search", terms=["документ"], statuses=[TaskStatus.NEW],
+        due_from=start, due_before=end, overdue=False, without_deadline=False)
+    async with sessions() as session:
+        found = await find_tasks(session, user_id=1001, filters=filters, now=now, page=1, page_size=8)
+        assert [task.id for task in found] == [match_id]
+        overdue = filters.model_copy(update={"due_from":None,"due_before":None,"statuses":[],"overdue":True})
+        assert [task.id for task in await find_tasks(session, user_id=1001, filters=overdue, now=now, page=1, page_size=8)] == [match_id]
+        timeless = filters.model_copy(update={"due_from":None,"due_before":None,"without_deadline":True})
+        assert [task.id for task in await find_tasks(session, user_id=1001, filters=timeless, now=now, page=1, page_size=8)] == [no_date_id]
+        escaped = filters.model_copy(update={"due_from":None,"due_before":None,"terms":["%"]})
+        assert [task.id for task in await find_tasks(session, user_id=1001, filters=escaped, now=now, page=1, page_size=8)] == [literal_id]
+        escaped.terms = ["' OR 1=1 --"]
+        assert not await find_tasks(session, user_id=1001, filters=escaped, now=now, page=1, page_size=8)
+
+
+@pytest.mark.asyncio
+async def test_search_menu_paginates_without_repeating_ai_request(sessions, monkeypatch):
+    from types import SimpleNamespace
+    from aiogram import Bot, Dispatcher
+    from aiogram.types import Update
+    from pydantic import SecretStr
+    from bot.handlers import drafts, menu, search, start, tasks
+    from bot.terms_middleware import TermsMiddleware
+    from core.services.search import SearchFilters
+
+    async with sessions.begin() as session:
+        user = await upsert_user(session, telegram_id=1001, first_name="Анна", username=None)
+        await upsert_user(session, telegram_id=1002, first_name="Иван", username=None)
+        session.add(TermsVersion(version="search-test", url_terms="https://example.org/t",
+                                 url_privacy="https://example.org/p", is_current=True))
+        await session.flush()
+        user.terms_version = "search-test"
+        user.terms_accepted_at = datetime.now(UTC)
+        for number in range(10):
+            await create_task(session, user_id=1001, title=f"Документ {number}")
+        await create_task(session, user_id=1002, title="Чужой документ")
+    filters = SearchFilters(kind="search", terms=["документ"], statuses=[], due_from=None,
+                            due_before=None, overdue=False, without_deadline=False)
+    parse = AsyncMock(return_value=filters)
+    monkeypatch.setattr(search, "parse_search", parse)
+    send = AsyncMock()
+    sender = {"id":1001, "is_bot":False, "first_name":"Анна"}
+    message = {"chat":{"id":1001,"type":"private"},"date":1794981600}
+    dispatcher = Dispatcher(session_factory=sessions,
+        settings=SimpleNamespace(gemini_api_key=SecretStr("test"),gemini_model="test"))
+    dispatcher.message.outer_middleware(TermsMiddleware())
+    dispatcher.callback_query.outer_middleware(TermsMiddleware())
+    routers = (start.router, menu.router, tasks.router, search.router, drafts.router)
+    dispatcher.include_routers(*routers)
+    try:
+        async with Bot("123456:test") as bot:
+            monkeypatch.setattr(bot.session, "make_request", send)
+            for index, text in enumerate(("Поиск", "покажи задачи про документы"), 1):
+                await dispatcher.feed_update(bot, Update(update_id=index,
+                    message={**message,"message_id":index,"from":sender,"text":text}))
+            page = send.await_args.args[1]
+            assert "Чужой" not in page.text
+            next_button = page.reply_markup.inline_keyboard[-1][0]
+            assert next_button.text == "Дальше"
+            await dispatcher.feed_update(bot, Update(update_id=3,callback_query={
+                "id":"next","from":sender,"chat_instance":"test",
+                "message":{**message,"message_id":3,"text":page.text},"data":next_button.callback_data,
+            }))
+            page = send.await_args.args[1]
+            assert "Чужой" not in page.text
+            assert page.reply_markup.inline_keyboard[-1][0].text == "Назад"
+            assert len(page.reply_markup.inline_keyboard) == 3
+            parse.assert_awaited_once()
+    finally:
+        dispatcher.sub_routers.clear()
+        for router in routers:
+            router._parent_router = None

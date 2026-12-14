@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from bot.handlers.drafts import router as drafts_router
 from bot.handlers.menu import router as menu_router
+from bot.handlers.search import router as search_router
 from bot.handlers.start import router
 from bot.handlers.tasks import router as tasks_router
 from bot.reports import run_reports
@@ -46,6 +47,7 @@ async def main() -> None:
     dispatcher.include_router(router)
     dispatcher.include_router(menu_router)
     dispatcher.include_router(tasks_router)
+    dispatcher.include_router(search_router)
     dispatcher.include_router(drafts_router)
 
     logger.info("Запускаем Telegram-бота в режиме polling")

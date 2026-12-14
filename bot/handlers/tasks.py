@@ -30,7 +30,7 @@ USER_STATUSES = (
     TaskStatus.POSTPONED, TaskStatus.CANCELLED,
 )
 ACTIVE = (TaskStatus.NEW, TaskStatus.IN_PROGRESS, TaskStatus.POSTPONED, TaskStatus.OVERDUE)
-LISTS = ("today", "tomorrow", "week", "overdue", "completed", "all", "search")
+LISTS = ("today", "tomorrow", "week", "overdue", "completed", "all")
 PAGE_SIZE = 8
 RECURRENCES = {Recurrence.DAILY: "Каждый день", Recurrence.WEEKLY: "Каждую неделю", Recurrence.MONTHLY: "Каждый месяц"}
 
@@ -228,14 +228,11 @@ async def list_tasks(
     mode = command.command
     args = (command.args or "").strip()
     try:
-        page = 1 if mode == "search" else int(args or "1")
+        page = int(args or "1")
         if not 1 <= page <= 1_000_000:
             raise ValueError
     except ValueError:
         await message.answer(f"Укажи номер страницы. Пример: /{mode} 2")
-        return
-    if mode == "search" and not args:
-        await message.answer("Укажи слово или часть названия задачи, например «хлеб».")
         return
 
     owner_id = message.from_user.id if user_id is None else user_id
@@ -255,8 +252,6 @@ async def list_tasks(
             query = query.where(Task.due_at < now, Task.status.in_(ACTIVE))
         elif mode == "completed":
             query = query.where(Task.status == TaskStatus.COMPLETED)
-        elif mode == "search":
-            query = query.where(Task.title.icontains(args, autoescape=True))
         tasks = (await session.scalars(query.order_by(Task.id.desc()).offset((page - 1) * PAGE_SIZE).limit(PAGE_SIZE + 1))).all()
     if not tasks:
         await message.answer("Задач не найдено.")
@@ -265,8 +260,6 @@ async def list_tasks(
         f"№{task.id} — {' '.join(task.title.split())[:160]} ({STATUSES[task.status]})"
         for task in tasks[:PAGE_SIZE]
     ]
-    if len(tasks) > PAGE_SIZE and mode == "search":
-        lines.append("Уточни запрос, чтобы увидеть меньше результатов.")
     rows = [[InlineKeyboardButton(
         text=f"Открыть №{task.id}",
         callback_data=TaskNavigation(action="task", number=task.id).pack(),
@@ -279,7 +272,7 @@ async def list_tasks(
             ("Назад", page - 1, page > 1),
             ("Дальше", page + 1, len(tasks) > PAGE_SIZE and page < 1_000_000),
         )
-        if enabled and mode != "search"
+        if enabled
     ]
     if pages:
         rows.append(pages)

@@ -4,6 +4,8 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import Message
 
 from bot.handlers import start, tasks
+from bot.handlers.search import search_tasks
+from core.config import BotSettings
 from bot.menu import ACTIONS, CANCEL, HELP, HOME, SECTIONS, keyboard
 
 router = Router()
@@ -57,11 +59,13 @@ async def open_menu(message: Message, state: FSMContext, session_factory) -> Non
 
 
 @router.message(StateFilter(WAITING_FOR_VALUE), F.text, ~F.text.startswith("/"))
-async def receive_value(message: Message, state: FSMContext, session_factory) -> None:
+async def receive_value(message: Message, state: FSMContext, session_factory, settings: BotSettings) -> None:
     data = await state.get_data()
     command = data["menu_command"]
     await state.set_state(None)
     await state.update_data(menu_command=None, ai_input=None)
-    await TASK_COMMANDS[command](
-        message, CommandObject(command=command, args=message.text.strip()), session_factory,
-    )
+    parsed = CommandObject(command=command, args=message.text.strip())
+    if command == "search":
+        await search_tasks(message, parsed, settings, state, session_factory)
+    else:
+        await TASK_COMMANDS[command](message, parsed, session_factory)

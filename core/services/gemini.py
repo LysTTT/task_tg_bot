@@ -78,6 +78,10 @@ async def parse_task(
             },
         },
     }
+    return TaskDraft.model_validate_json(await generate_json(settings, payload))
+
+
+async def generate_json(settings: BotSettings, payload: dict) -> str:
     url = (
         "https://generativelanguage.googleapis.com/v1beta/models/"
         f"{settings.gemini_model}:generateContent"
@@ -93,4 +97,4 @@ async def parse_task(
                     break
             await asyncio.sleep(1)
     raw = body["candidates"][0]["content"]["parts"][0]["text"]
-    return TaskDraft.model_validate_json(raw)
+    return raw
