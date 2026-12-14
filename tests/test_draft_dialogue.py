@@ -11,6 +11,11 @@ from pydantic import SecretStr
 from bot.handlers import drafts
 
 
+@pytest.fixture(autouse=True)
+def skip_metrics_in_unit_tests(monkeypatch):
+    monkeypatch.setattr(drafts, "record_parse_result", AsyncMock())
+
+
 @pytest.mark.asyncio
 async def test_clarification_uses_original_task_until_expiry(monkeypatch):
     state = FSMContext(MemoryStorage(), StorageKey(bot_id=1, chat_id=1, user_id=1))

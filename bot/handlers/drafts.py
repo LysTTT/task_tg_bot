@@ -1,6 +1,6 @@
 import logging
 from datetime import UTC, datetime
-from time import time
+from time import perf_counter, time
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -18,6 +18,7 @@ from core.models import Recurrence
 from core.services.gemini import TaskDraft, parse_task
 from core.services.speech import transcribe_voice
 from core.services.tasks import create_task
+from core.services.llm_requests import record_parse_result
 from core.services.users import get_user
 
 logger = logging.getLogger(__name__)
@@ -60,9 +61,14 @@ async def prepare_draft(
         await message.answer("Отправь /start, чтобы создать профиль.")
         return
     zone = ZoneInfo(user.timezone)
+    started = perf_counter()
     try:
         draft = await parse_task(settings, datetime.now(zone), user.timezone, text=text)
-    except (ClientError, TimeoutError, ValueError, KeyError, IndexError, TypeError):
+    except (ClientError, TimeoutError, ValueError, KeyError, IndexError, TypeError) as error:
+        await record_parse_result(
+            session_factory, settings, user_id=user_id, from_voice=from_voice,
+            duration_ms=int((perf_counter() - started) * 1000), error_type=type(error).__name__,
+        )
         nonce = uuid4().hex
         await state.update_data(ai_task={
             "nonce": nonce, "expires": time() + DRAFT_LIFETIME,
@@ -73,6 +79,10 @@ async def prepare_draft(
             reply_markup=buttons("retry_ai", nonce, "Повторить разбор"),
         )
         return
+    await record_parse_result(
+        session_factory, settings, user_id=user_id, from_voice=from_voice,
+        duration_ms=int((perf_counter() - started) * 1000),
+    )
     await state.update_data(ai_input=None, ai_task={})
     if draft.kind == "not_task":
         await message.answer("Не нашёл задачи. Напиши, что нужно сделать. Например, «Купить хлеб».")

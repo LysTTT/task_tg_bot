@@ -221,7 +221,7 @@ async def test_plain_text_uses_gemini_before_creating_task(sessions, monkeypatch
     sender = {"id": 1001, "is_bot": False, "first_name": "Анна"}
     message = {"chat": {"id": 1001, "type": "private"}, "date": 1794981600}
     dispatcher = Dispatcher(
-        settings=SimpleNamespace(gemini_api_key=SecretStr("test")),
+        settings=SimpleNamespace(gemini_api_key=SecretStr("test"), gemini_model="test-model"),
         session_factory=sessions,
     )
     dispatcher.message.outer_middleware(TermsMiddleware())
@@ -492,3 +492,24 @@ async def test_comments_are_private_deduplicated_and_deleted_with_profile(sessio
         assert await session.scalar(select(func.count()).select_from(TaskComment)) == 1
         await delete_user(session, 1001)
         assert await session.scalar(select(func.count()).select_from(TaskComment)) == 0
+
+
+@pytest.mark.asyncio
+async def test_llm_request_metadata_is_recorded_and_erased_with_profile(sessions):
+    from types import SimpleNamespace
+    from core.models import LlmRequest
+    from core.services.llm_requests import record_parse_result
+
+    async with sessions.begin() as session:
+        await upsert_user(session, telegram_id=1001, first_name="Анна", username=None)
+    settings = SimpleNamespace(gemini_model="test-model")
+    await record_parse_result(sessions, settings, user_id=1001, from_voice=False, duration_ms=40)
+    await record_parse_result(sessions, settings, user_id=1001, from_voice=True,
+                              duration_ms=80, error_type="TimeoutError")
+    async with sessions.begin() as session:
+        rows = (await session.scalars(select(LlmRequest).order_by(LlmRequest.id))).all()
+        assert [(row.status, row.input_kind, row.duration_ms, row.error_type) for row in rows] == [
+            ("success", "text", 40, None), ("error", "voice", 80, "TimeoutError"),
+        ]
+        await delete_user(session, 1001)
+        assert await session.scalar(select(func.count()).select_from(LlmRequest)) == 0

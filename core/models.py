@@ -161,3 +161,21 @@ class TaskComment(Base):
     message_id: Mapped[int | None] = mapped_column(BigInteger)
     body: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class LlmRequest(Base):
+    __tablename__ = "llm_requests"
+    __table_args__ = (
+        CheckConstraint("duration_ms >= 0", name="ck_llm_requests_duration"),
+        CheckConstraint("status IN ('success', 'error')", name="ck_llm_requests_status"),
+        CheckConstraint("input_kind IN ('text', 'voice')", name="ck_llm_requests_input_kind"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.telegram_id", ondelete="CASCADE"), index=True)
+    model: Mapped[str] = mapped_column(Text)
+    input_kind: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(Text)
+    duration_ms: Mapped[int] = mapped_column(Integer)
+    error_type: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
