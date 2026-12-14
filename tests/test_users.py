@@ -226,7 +226,7 @@ async def test_plain_text_uses_gemini_before_creating_task(sessions, monkeypatch
     )
     dispatcher.message.outer_middleware(TermsMiddleware())
     dispatcher.callback_query.outer_middleware(TermsMiddleware())
-    routers = (start.router, menu.router, drafts.router, tasks.router)
+    routers = (start.router, menu.router, tasks.router, drafts.router)
     dispatcher.include_routers(*routers)
 
     try:
@@ -303,6 +303,30 @@ async def test_plain_text_uses_gemini_before_creating_task(sessions, monkeypatch
                     assert "Повтор: Каждый день" in response.text
                 else:
                     assert "Повтор:" not in response.text
+
+            await dispatcher.feed_update(bot, Update(
+                update_id=45,
+                callback_query={
+                    "id": "comment-add", "from": sender, "chat_instance": "test",
+                    "message": {**message, "message_id": 20, "text": listing.text},
+                    "data": tasks.CommentAction(task_id=int(open_button.text.split("№")[1]), action="add").pack(),
+                },
+            ))
+            await dispatcher.feed_update(bot, Update(
+                update_id=46,
+                message={**message, "message_id": 46, "from": sender, "text": "Купить в соседнем магазине"},
+            ))
+            assert send.await_args.args[1].text == "Комментарий сохранён."
+            assert parse.await_count == 2
+            await dispatcher.feed_update(bot, Update(
+                update_id=47,
+                callback_query={
+                    "id": "comment-view", "from": sender, "chat_instance": "test",
+                    "message": {**message, "message_id": 20, "text": listing.text},
+                    "data": tasks.CommentAction(task_id=int(open_button.text.split("№")[1]), action="view").pack(),
+                },
+            ))
+            assert "Купить в соседнем магазине" in send.await_args.args[1].text
 
             for index in (30, 32):
                 await dispatcher.feed_update(bot, Update(
@@ -442,3 +466,29 @@ async def test_recurrence_rejects_task_without_deadline_and_foreign_owner(sessio
         assert await set_recurrence(session, user_id=1002, task_id=task_id, rule=Recurrence.DAILY) is None
         with pytest.raises(ValueError):
             await set_recurrence(session, user_id=1001, task_id=task_id, rule=Recurrence.DAILY)
+
+
+@pytest.mark.asyncio
+async def test_comments_are_private_deduplicated_and_deleted_with_profile(sessions):
+    from core.models import TaskComment
+    from core.services.tasks import add_comment
+
+    async with sessions.begin() as session:
+        await upsert_user(session, telegram_id=1001, first_name="Анна", username=None)
+        await upsert_user(session, telegram_id=1002, first_name="Иван", username=None)
+        task = await create_task(session, user_id=1001, title="Купить хлеб")
+        task_id = task.id
+    async with sessions.begin() as session:
+        assert await add_comment(session, user_id=1002, task_id=task_id, body="Чужой") is None
+        first = await add_comment(session, user_id=1001, task_id=task_id, body="  Список  ", message_id=50)
+        assert first.body == "Список"
+        repeated = await add_comment(session, user_id=1001, task_id=task_id, body="Повтор", message_id=50)
+        assert repeated.id == first.id
+        assert repeated.body == "Список"
+        with pytest.raises(ValueError):
+            await add_comment(session, user_id=1001, task_id=task_id, body=" " )
+        with pytest.raises(ValueError):
+            await add_comment(session, user_id=1001, task_id=task_id, body="а" * 1001)
+        assert await session.scalar(select(func.count()).select_from(TaskComment)) == 1
+        await delete_user(session, 1001)
+        assert await session.scalar(select(func.count()).select_from(TaskComment)) == 0

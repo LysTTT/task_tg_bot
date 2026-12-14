@@ -45,8 +45,8 @@ async def main() -> None:
     dispatcher.callback_query.outer_middleware(terms_middleware)
     dispatcher.include_router(router)
     dispatcher.include_router(menu_router)
-    dispatcher.include_router(drafts_router)
     dispatcher.include_router(tasks_router)
+    dispatcher.include_router(drafts_router)
 
     logger.info("Запускаем Telegram-бота в режиме polling")
     reports = asyncio.create_task(run_reports(bot, session_factory))

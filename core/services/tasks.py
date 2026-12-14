@@ -5,7 +5,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.models import Recurrence, Task, TaskEvent, TaskStatus, User
+from core.models import Recurrence, Task, TaskComment, TaskEvent, TaskStatus, User
 from core.services.recurrence import next_occurrence
 
 
@@ -102,3 +102,23 @@ async def set_recurrence(
         task.recurrence_day = None
         task.recurrence_time = None
     return task
+
+
+async def add_comment(
+    session: AsyncSession, *, user_id: int, task_id: int,
+    body: str, message_id: int | None = None,
+) -> TaskComment | None:
+    body = body.strip()
+    if not 1 <= len(body) <= 1000:
+        raise ValueError("Комментарий должен содержать от 1 до 1000 символов.")
+    task = await get_task(session, user_id=user_id, task_id=task_id, lock=True)
+    if task is None:
+        return None
+    comment = await session.scalar(insert(TaskComment).values(
+        task_id=task_id, body=body, message_id=message_id,
+    ).on_conflict_do_nothing(constraint="uq_task_comments_message").returning(TaskComment))
+    if comment is None:
+        return (await session.scalars(select(TaskComment).where(
+            TaskComment.task_id == task_id, TaskComment.message_id == message_id,
+        ))).one()
+    return comment

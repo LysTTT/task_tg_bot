@@ -2,14 +2,15 @@ from datetime import UTC, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from aiogram import F, Router
-from aiogram.filters import Command, CommandObject
+from aiogram.filters import Command, CommandObject, StateFilter
+from aiogram.fsm.context import FSMContext
 from aiogram.filters.callback_data import CallbackData
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from core.models import Recurrence, Task, TaskStatus
-from core.services.tasks import change_status, get_task, postpone_task, set_recurrence
+from core.models import Recurrence, Task, TaskComment, TaskStatus
+from core.services.tasks import change_status, get_task, postpone_task, set_recurrence, add_comment
 from core.services.users import get_user
 
 router = Router()
@@ -50,6 +51,12 @@ class PostponeTask(CallbackData, prefix="postpone"):
     period: str
 
 
+class CommentAction(CallbackData, prefix="comment"):
+    task_id: int
+    action: str
+    page: int = 1
+
+
 class RecurrenceAction(CallbackData, prefix="repeat"):
     task_id: int
     rule: str
@@ -80,6 +87,10 @@ def keyboard(task: Task) -> InlineKeyboardMarkup:
         rows.append([InlineKeyboardButton(
             text="Повторение", callback_data=RecurrenceAction(task_id=task.id, rule="choose").pack(),
         )])
+    rows.append([
+        InlineKeyboardButton(text="Написать комментарий", callback_data=CommentAction(task_id=task.id, action="add").pack()),
+        InlineKeyboardButton(text="Комментарии", callback_data=CommentAction(task_id=task.id, action="view").pack()),
+    ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -325,3 +336,71 @@ async def update_task(callback: CallbackQuery, callback_data: TaskAction, sessio
 @router.message(F.document | F.photo | F.video | F.animation | F.audio | F.video_note)
 async def unsupported_attachment(message: Message):
     await message.answer("Опиши задачу текстом или отправь голосовое сообщение.")
+
+
+@router.callback_query(CommentAction.filter())
+async def task_comments(
+    callback: CallbackQuery, callback_data: CommentAction, state: FSMContext,
+    session_factory: async_sessionmaker[AsyncSession],
+):
+    if (callback_data.action not in ("add", "view") or not 0 < callback_data.task_id < 2**63
+            or not 1 <= callback_data.page <= 1_000_000):
+        await callback.answer("Действие недоступно.", show_alert=True)
+        return
+    if not isinstance(callback.message, Message):
+        await callback.answer("Открой карточку задачи заново.", show_alert=True)
+        return
+    async with session_factory() as session:
+        task = await get_task(session, user_id=callback.from_user.id, task_id=callback_data.task_id)
+        user = await get_user(session, callback.from_user.id)
+        if task is None or user is None:
+            await callback.answer("Задача не найдена.", show_alert=True)
+            return
+        comments = (await session.scalars(select(TaskComment).where(
+            TaskComment.task_id == task.id,
+        ).order_by(TaskComment.id.desc()).offset((callback_data.page - 1) * 2).limit(3))).all()
+    await callback.answer()
+    if callback_data.action == "add":
+        from bot.menu import keyboard as menu_keyboard
+        await state.update_data(comment_task=task.id, ai_input=None)
+        await state.set_state("task:comment")
+        await callback.message.answer("Напиши комментарий до 1000 символов или нажми «Отмена ввода».",
+                                      reply_markup=menu_keyboard("Задачи"))
+        return
+    lines = [f"Комментарии к задаче №{task.id}"]
+    zone = ZoneInfo(user.timezone)
+    for comment in comments[:2]:
+        lines.append(f"{comment.created_at.astimezone(zone):%d.%m.%Y %H:%M}\n{comment.body}")
+    if not comments:
+        lines.append("Комментариев пока нет.")
+    rows = []
+    for label, page, enabled in (("Ранее", callback_data.page + 1, len(comments) > 2 and callback_data.page < 1_000_000),
+                                  ("Новее", callback_data.page - 1, callback_data.page > 1)):
+        if enabled:
+            rows.append([InlineKeyboardButton(text=label, callback_data=CommentAction(
+                task_id=task.id, action="view", page=page,
+            ).pack())])
+    rows.append([InlineKeyboardButton(text="Открыть задачу", callback_data=TaskNavigation(
+        action="task", number=task.id,
+    ).pack())])
+    await callback.message.answer("\n\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@router.message(StateFilter("task:comment"), F.text, ~F.text.startswith("/"))
+async def save_comment(message: Message, state: FSMContext, session_factory: async_sessionmaker[AsyncSession]):
+    task_id = (await state.get_data()).get("comment_task")
+    if task_id is None:
+        await state.set_state(None)
+        await message.answer("Время ввода истекло. Открой задачу и нажми «Написать комментарий» ещё раз.")
+        return
+    try:
+        async with session_factory.begin() as session:
+            comment = await add_comment(session, user_id=message.from_user.id, task_id=task_id,
+                                        body=message.text, message_id=message.message_id)
+    except ValueError as error:
+        await message.answer(str(error))
+        return
+    await state.set_state(None)
+    await state.update_data(comment_task=None)
+    text = "Комментарий сохранён." if comment is not None else "Задача не найдена."
+    await message.answer(text)
