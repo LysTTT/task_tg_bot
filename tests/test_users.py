@@ -324,3 +324,33 @@ async def test_plain_text_uses_gemini_before_creating_task(sessions, monkeypatch
         assert (task.title, task.due_at) == ("Купить хлеб", datetime(2026, 12, 18, 15, tzinfo=UTC))
         assert (await session.scalars(select(TaskEvent))).one().task_id == task.id
         assert (await session.get(User, 1001)).morning_report_time.strftime("%H:%M") == "09:15"
+
+
+@pytest.mark.asyncio
+async def test_postpone_rejects_stale_clicks_foreign_and_closed_tasks(sessions):
+    from datetime import timedelta
+    from core.services.tasks import postpone_task
+
+    original = datetime(2026, 12, 18, 15, tzinfo=UTC)
+    async with sessions.begin() as session:
+        await upsert_user(session, telegram_id=1001, first_name="Анна", username=None)
+        await upsert_user(session, telegram_id=1002, first_name="Иван", username=None)
+        task = await create_task(session, user_id=1001, title="Купить хлеб")
+        task.due_at = original
+        task_id = task.id
+
+    async with sessions.begin() as session:
+        assert await postpone_task(session, user_id=1002, task_id=task_id,
+            expected_deadline=int(original.timestamp()), due_at=original + timedelta(hours=1)) is None
+        changed = await postpone_task(session, user_id=1001, task_id=task_id,
+            expected_deadline=int(original.timestamp()), due_at=original + timedelta(hours=1))
+        assert changed.status == TaskStatus.POSTPONED
+        assert changed.due_at == original + timedelta(hours=1)
+
+    async with sessions.begin() as session:
+        assert await postpone_task(session, user_id=1001, task_id=task_id,
+            expected_deadline=int(original.timestamp()), due_at=original + timedelta(hours=2)) is None
+        await change_status(session, user_id=1001, task_id=task_id, status=TaskStatus.COMPLETED)
+        assert await postpone_task(session, user_id=1001, task_id=task_id,
+            expected_deadline=int((original + timedelta(hours=1)).timestamp()),
+            due_at=original + timedelta(hours=2)) is None

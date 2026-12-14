@@ -1,3 +1,5 @@
+from datetime import datetime
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,4 +35,19 @@ async def change_status(
     if task is not None and task.status != status:
         session.add(TaskEvent(task_id=task.id, old_status=task.status, new_status=status))
         task.status = status
+    return task
+
+
+async def postpone_task(
+    session: AsyncSession, *, user_id: int, task_id: int,
+    expected_deadline: int, due_at: datetime,
+) -> Task | None:
+    task = await get_task(session, user_id=user_id, task_id=task_id, lock=True)
+    if task is None or task.status in (TaskStatus.COMPLETED, TaskStatus.CANCELLED):
+        return None
+    current = int(task.due_at.timestamp()) if task.due_at else 0
+    if current != expected_deadline:
+        return None
+    task.due_at = due_at
+    await change_status(session, user_id=user_id, task_id=task_id, status=TaskStatus.POSTPONED)
     return task

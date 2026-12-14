@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from core.models import Task, TaskStatus
-from core.services.tasks import change_status, get_task
+from core.services.tasks import change_status, get_task, postpone_task
 from core.services.users import get_user
 
 router = Router()
@@ -43,19 +43,72 @@ class TaskNavigation(CallbackData, prefix="task_nav"):
     number: int
 
 
+class PostponeTask(CallbackData, prefix="postpone"):
+    task_id: int
+    deadline: int
+    period: str
+
+
 def card(task: Task, zone: ZoneInfo) -> str:
     deadline = task.due_at.astimezone(zone).strftime("%d.%m.%Y %H:%M") if task.due_at else "без срока"
     return f"Задача №{task.id}\n{task.title}\nСтатус: {STATUSES[task.status]}\nСрок: {deadline}"
 
 
 def keyboard(task: Task) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
+    rows = [
         [InlineKeyboardButton(
             text=STATUSES[status],
             callback_data=TaskAction(task_id=task.id, status=status).pack(),
         )]
         for status in USER_STATUSES if status != task.status
-    ])
+    ]
+    if task.status in ACTIVE:
+        rows.append([
+            InlineKeyboardButton(text=label, callback_data=PostponeTask(
+                task_id=task.id, deadline=int(task.due_at.timestamp()) if task.due_at else 0,
+                period=period,
+            ).pack())
+            for label, period in (("На час", "hour"), ("На день", "day"))
+        ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(PostponeTask.filter())
+async def postpone(
+    callback: CallbackQuery, callback_data: PostponeTask,
+    session_factory: async_sessionmaker[AsyncSession],
+):
+    if callback_data.period not in ("hour", "day") or not 0 < callback_data.task_id < 2**63:
+        await callback.answer("Действие недоступно.", show_alert=True)
+        return
+    async with session_factory.begin() as session:
+        user = await get_user(session, callback.from_user.id)
+        if user is None:
+            await callback.answer("Открой бота заново через /start.", show_alert=True)
+            return
+        zone = ZoneInfo(user.timezone)
+        now = datetime.now(UTC)
+        # Для просроченной задачи отсчитываем перенос от текущего времени.
+        try:
+            base = max(now.timestamp(), callback_data.deadline)
+            if callback_data.period == "day":
+                local = datetime.fromtimestamp(base, zone)
+                due_at = (local + timedelta(days=1)).astimezone(UTC)
+            else:
+                due_at = datetime.fromtimestamp(base, UTC) + timedelta(hours=1)
+        except (ValueError, OverflowError, OSError):
+            await callback.answer("Этот срок нельзя перенести.", show_alert=True)
+            return
+        task = await postpone_task(
+            session, user_id=user.telegram_id, task_id=callback_data.task_id,
+            expected_deadline=callback_data.deadline, due_at=due_at,
+        )
+    if task is None:
+        await callback.answer("Карточка устарела или задача закрыта. Открой её заново.", show_alert=True)
+        return
+    await callback.answer("Срок перенесён.")
+    if isinstance(callback.message, Message):
+        await callback.message.edit_text(card(task, zone), reply_markup=keyboard(task))
 
 
 @router.message(Command("task"))
