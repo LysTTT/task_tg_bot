@@ -354,3 +354,23 @@ async def test_postpone_rejects_stale_clicks_foreign_and_closed_tasks(sessions):
         assert await postpone_task(session, user_id=1001, task_id=task_id,
             expected_deadline=int((original + timedelta(hours=1)).timestamp()),
             due_at=original + timedelta(hours=2)) is None
+
+
+@pytest.mark.asyncio
+async def test_saving_same_draft_keeps_task_and_event_unique(sessions):
+    due_at = datetime(2026, 12, 18, 15, tzinfo=UTC)
+    async with sessions.begin() as session:
+        await upsert_user(session, telegram_id=1001, first_name="Анна", username=None)
+        task = await create_task(session, user_id=1001, title="Купить хлеб",
+            due_at=due_at, creation_key="draft-1")
+        task_id = task.id
+    async with sessions.begin() as session:
+        repeated = await create_task(session, user_id=1001, title="Повторный запрос",
+            creation_key="draft-1")
+        assert repeated.id == task_id
+        assert repeated.title == "Купить хлеб"
+        assert repeated.due_at == due_at
+        assert await session.scalar(select(func.count()).select_from(Task)) == 1
+        assert await session.scalar(select(func.count()).select_from(TaskEvent)) == 1
+        other = await create_task(session, user_id=1001, title="Купить хлеб")
+        assert other.id != task_id

@@ -1,23 +1,30 @@
 from datetime import datetime
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.models import Task, TaskEvent, TaskStatus
 
 
-async def create_task(session: AsyncSession, *, user_id: int, title: str) -> Task:
+async def create_task(
+    session: AsyncSession, *, user_id: int, title: str,
+    due_at: datetime | None = None, creation_key: str | None = None,
+) -> Task:
     title = title.strip()
     if not title:
         raise ValueError("Название задачи не должно быть пустым.")
 
-    task = Task(user_id=user_id, title=title, status=TaskStatus.NEW)
-    session.add(task)
-    await session.flush()
-
-    session.add(
-        TaskEvent(task_id=task.id, old_status=None, new_status=task.status)
-    )
+    statement = insert(Task).values(
+        user_id=user_id, title=title, status=TaskStatus.NEW,
+        due_at=due_at, creation_key=creation_key,
+    ).on_conflict_do_nothing(constraint="uq_tasks_user_creation_key").returning(Task)
+    task = await session.scalar(statement)
+    if task is None:
+        return (await session.scalars(select(Task).where(
+            Task.user_id == user_id, Task.creation_key == creation_key,
+        ))).one()
+    session.add(TaskEvent(task_id=task.id, old_status=None, new_status=task.status))
     return task
 
 

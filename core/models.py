@@ -11,6 +11,7 @@ from sqlalchemy import (
     Index,
     Text,
     Time,
+    UniqueConstraint,
     false,
     func,
     text,
@@ -87,6 +88,9 @@ def _task_status_type(name: str) -> Enum:
 
 class Task(Base):
     __tablename__ = "tasks"
+    __table_args__ = (UniqueConstraint("user_id", "creation_key", name="uq_tasks_user_creation_key"),)
+
+    creation_key: Mapped[str | None] = mapped_column(Text)
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.telegram_id"), index=True)

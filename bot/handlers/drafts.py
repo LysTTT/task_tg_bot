@@ -238,9 +238,11 @@ async def save(
     async with session_factory.begin() as session:
         user = await get_user(session, callback.from_user.id)
         if user is not None:
-            task = await create_task(session, user_id=user.telegram_id, title=draft.title)
-            if draft.due_at is not None:
-                task.due_at = draft.due_at.astimezone(UTC)
+            task = await create_task(
+                session, user_id=user.telegram_id, title=draft.title,
+                due_at=draft.due_at.astimezone(UTC) if draft.due_at else None,
+                creation_key=data["nonce"],
+            )
     await state.update_data(ai_task={}, ai_input=None)
     if user is None:
         await callback.answer("Отправь /start, чтобы создать профиль.", show_alert=True)
