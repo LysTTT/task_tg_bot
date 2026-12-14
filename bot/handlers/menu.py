@@ -30,7 +30,7 @@ async def open_menu(message: Message, state: FSMContext, session_factory) -> Non
     data = await state.get_data()
     section = data.get("menu_section", HOME)
     await state.set_state(None)
-    await state.update_data(menu_command=None)
+    await state.update_data(menu_command=None, ai_input=None)
     label = message.text
 
     if label == HELP:
@@ -61,7 +61,7 @@ async def receive_value(message: Message, state: FSMContext, session_factory) ->
     data = await state.get_data()
     command = data["menu_command"]
     await state.set_state(None)
-    await state.update_data(menu_command=None)
+    await state.update_data(menu_command=None, ai_input=None)
     await TASK_COMMANDS[command](
         message, CommandObject(command=command, args=message.text.strip()), session_factory,
     )

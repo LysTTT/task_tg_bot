@@ -4,6 +4,8 @@ services:
     build: .
     env_file: .env
     environment:
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
       HF_HOME: /var/cache/taskbot/huggingface
@@ -11,6 +13,8 @@ services:
       - whisper_cache:/var/cache/taskbot/huggingface
       - ./logs:/app/logs
     depends_on:
+      redis:
+        condition: service_healthy
       postgres:
         condition: service_healthy
     command: ["sh", "-c", "python -m alembic upgrade head && exec python -m bot.main"]

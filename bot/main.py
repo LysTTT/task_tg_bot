@@ -3,7 +3,9 @@ import logging
 from contextlib import suppress
 
 from aiogram import Bot, Dispatcher
-from aiogram.fsm.storage.memory import SimpleEventIsolation
+from aiogram.fsm.storage.redis import RedisStorage
+from aiogram.fsm.storage.base import DefaultKeyBuilder
+from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from bot.handlers.drafts import router as drafts_router
@@ -27,10 +29,16 @@ async def main() -> None:
     engine = create_db_engine(settings)
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
     bot = Bot(token=settings.bot_token.get_secret_value())
+    storage = RedisStorage(
+        Redis(host=settings.redis_host, port=settings.redis_port),
+        key_builder=DefaultKeyBuilder(with_bot_id=True),
+        state_ttl=900, data_ttl=900,
+    )
     dispatcher = Dispatcher(
+        storage=storage,
         session_factory=session_factory,
         settings=settings,
-        events_isolation=SimpleEventIsolation(),
+        events_isolation=storage.create_isolation(lock_kwargs={"timeout": 600}),
     )
     terms_middleware = TermsMiddleware()
     dispatcher.message.outer_middleware(terms_middleware)
@@ -54,6 +62,7 @@ async def main() -> None:
         for task in (reports, log_cleanup):
             with suppress(asyncio.CancelledError):
                 await task
+        await storage.close()
         await bot.session.close()
         await engine.dispose()
 

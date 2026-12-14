@@ -30,7 +30,7 @@ async def start(
     if telegram_user is None:
         return
     await state.set_state(None)
-    await state.update_data(menu_section=HOME, menu_command=None)
+    await state.update_data(menu_section=HOME, menu_command=None, ai_input=None)
 
     async with session_factory.begin() as session:
         user = await upsert_user(
@@ -212,10 +212,11 @@ async def confirm_delete(message: Message) -> None:
 
 
 @router.callback_query(F.data.in_({"delete_profile", "keep_profile"}), F.message.chat.type == "private")
-async def handle_delete(callback: CallbackQuery, session_factory: async_sessionmaker[AsyncSession]) -> None:
+async def handle_delete(callback: CallbackQuery, session_factory: async_sessionmaker[AsyncSession], state: FSMContext) -> None:
     if callback.data == "delete_profile":
         async with session_factory.begin() as session:
             await delete_user(session, callback.from_user.id)
+        await state.clear()
         reply = "Профиль и задачи удалены. Для новой регистрации отправь /start."
     else:
         reply = "Удаление отменено."
@@ -240,7 +241,7 @@ async def accept_terms(
 
     if accepted:
         await state.set_state(None)
-        await state.update_data(menu_section=HOME, menu_command=None)
+        await state.update_data(menu_section=HOME, menu_command=None, ai_input=None)
         await callback.answer("Согласие сохранено.")
         if isinstance(callback.message, Message):
             await callback.message.answer("Напиши задачу или выбери действие в меню.", reply_markup=keyboard())

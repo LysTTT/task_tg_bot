@@ -1,6 +1,6 @@
 import logging
 from datetime import UTC, datetime
-from time import monotonic
+from time import time
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -28,17 +28,20 @@ DRAFT_LIFETIME = 900
 
 
 def buttons(action: str, nonce: str, label: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[[
+    rows = [[
         InlineKeyboardButton(text=label, callback_data=f"{action}:{nonce}"),
         InlineKeyboardButton(text="Отмена", callback_data=f"discard_ai:{nonce}"),
-    ]])
+    ]]
+    if action == "save_ai":
+        rows.append([InlineKeyboardButton(text="Изменить", callback_data=f"edit_ai:{nonce}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def pending(callback: CallbackQuery, state: FSMContext) -> dict | None:
     data = (await state.get_data()).get("ai_task", {})
     if (
         callback.data.rpartition(":")[2] != data.get("nonce")
-        or monotonic() >= data.get("expires", 0)
+        or time() >= data.get("expires", 0)
     ):
         await callback.answer("Открой новый черновик.", show_alert=True)
         return None
@@ -61,18 +64,19 @@ async def prepare_draft(
     except (ClientError, TimeoutError, ValueError, KeyError, IndexError, TypeError):
         await message.answer("Не удалось разобрать сообщение. Попробуй отправить его ещё раз чуть позже.")
         return
+    await state.update_data(ai_input=None, ai_task={})
     if draft.kind == "not_task":
         await message.answer("Не нашёл задачи. Напиши, что нужно сделать. Например, «Купить хлеб».")
         return
     if draft.kind == "unclear_deadline":
+        await state.update_data(ai_input={"text": text, "expires": time() + DRAFT_LIFETIME})
         await message.answer(
-            "Не удалось определить срок. Отправь задачу ещё раз с датой и временем. "
-            "Например, «Купить хлеб 18 декабря в 6 вечера»."
+            "Когда нужно выполнить задачу? Напиши, например, «завтра в 18:00» или «без срока»."
         )
         return
     nonce = uuid4().hex
     await state.update_data(ai_task={
-        "nonce": nonce, "expires": monotonic() + DRAFT_LIFETIME,
+        "nonce": nonce, "expires": time() + DRAFT_LIFETIME,
         "draft": draft.model_dump_json(),
     })
     deadline = draft.due_at.astimezone(zone).strftime("%d.%m.%Y %H:%M") if draft.due_at else "без срока"
@@ -100,6 +104,9 @@ async def draft_text(
     elif not text:
         await message.answer("Напиши задачу одним сообщением. Например, «Купить хлеб 18 декабря в 6 вечера».")
     else:
+        previous = (await state.get_data()).get("ai_input")
+        if previous and time() < previous["expires"]:
+            text = f"Исходная задача: {previous['text']}\nУточнение пользователя: {text}"
         await prepare_draft(
             message, settings, state, session_factory, user_id=message.from_user.id, text=text,
         )
@@ -114,8 +121,8 @@ async def offer_voice(message: Message, settings: BotSettings, state: FSMContext
         await message.answer("Отправь голосовое сообщение до минуты и до 5 МБ.")
     else:
         nonce = uuid4().hex
-        await state.update_data(ai_task={
-            "nonce": nonce, "expires": monotonic() + DRAFT_LIFETIME, "voice_id": voice.file_id,
+        await state.update_data(ai_input=None, ai_task={
+            "nonce": nonce, "expires": time() + DRAFT_LIFETIME, "voice_id": voice.file_id,
         })
         await message.answer(
             "Бот расшифрует запись локально и отправит полученный текст в Google Gemini.",
@@ -162,11 +169,29 @@ async def draft_voice(
     )
 
 
+@router.callback_query(F.data.startswith("edit_ai:"))
+async def edit(callback: CallbackQuery, state: FSMContext) -> None:
+    data = await pending(callback, state)
+    if data is None:
+        return
+    if not data.get("draft"):
+        await callback.answer("Черновик ещё не готов.", show_alert=True)
+        return
+    draft = TaskDraft.model_validate_json(data["draft"])
+    await state.update_data(ai_input={
+        "text": f"{draft.title}. Срок: {draft.due_at.isoformat() if draft.due_at else 'без срока'}",
+        "expires": time() + DRAFT_LIFETIME,
+    })
+    await callback.answer()
+    if isinstance(callback.message, Message):
+        await callback.message.answer("Напиши, что изменить, например «перенеси на завтра в 18:00».")
+
+
 @router.callback_query(F.data.startswith("discard_ai:"))
 async def discard(callback: CallbackQuery, state: FSMContext) -> None:
     if await pending(callback, state) is None:
         return
-    await state.update_data(ai_task={})
+    await state.update_data(ai_task={}, ai_input=None)
     await callback.answer("Отменено.")
     if isinstance(callback.message, Message):
         await callback.message.edit_reply_markup(reply_markup=None)
@@ -190,7 +215,7 @@ async def save(
             task = await create_task(session, user_id=user.telegram_id, title=draft.title)
             if draft.due_at is not None:
                 task.due_at = draft.due_at.astimezone(UTC)
-    await state.update_data(ai_task={})
+    await state.update_data(ai_task={}, ai_input=None)
     if user is None:
         await callback.answer("Отправь /start, чтобы создать профиль.", show_alert=True)
         return

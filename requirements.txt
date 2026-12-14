@@ -7,3 +7,5 @@ tzdata==2026.6
 faster-whisper==1.2.1
 # faster-whisper 1.2.1 передаёт в av.open аргумент, удалённый в PyAV 19.
 av==18.1.0
+
+redis==7.1.0
