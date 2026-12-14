@@ -553,7 +553,8 @@ async def test_search_enforces_owner_dates_status_and_literal_terms(sessions):
 
 
 @pytest.mark.asyncio
-async def test_search_menu_paginates_without_repeating_ai_request(sessions, monkeypatch):
+@pytest.mark.parametrize("search_entry", ["Поиск", "/search"])
+async def test_search_menu_paginates_without_repeating_ai_request(sessions, monkeypatch, search_entry):
     from types import SimpleNamespace
     from aiogram import Bot, Dispatcher
     from aiogram.types import Update
@@ -589,7 +590,7 @@ async def test_search_menu_paginates_without_repeating_ai_request(sessions, monk
     try:
         async with Bot("123456:test") as bot:
             monkeypatch.setattr(bot.session, "make_request", send)
-            for index, text in enumerate(("Поиск", "покажи задачи про документы"), 1):
+            for index, text in enumerate((search_entry, "покажи задачи про документы"), 1):
                 await dispatcher.feed_update(bot, Update(update_id=index,
                     message={**message,"message_id":index,"from":sender,"text":text}))
             page = send.await_args.args[1]
@@ -609,3 +610,91 @@ async def test_search_menu_paginates_without_repeating_ai_request(sessions, monk
         dispatcher.sub_routers.clear()
         for router in routers:
             router._parent_router = None
+
+
+@pytest.mark.asyncio
+async def test_scheduler_allows_one_worker_and_releases_lock(sessions, monkeypatch):
+    import asyncio
+    from bot import scheduler
+
+    monkeypatch.setattr(scheduler, "SCHEDULER_LOCK_ID", uuid4().int % (2**60))
+    ready = asyncio.Event()
+    stop = asyncio.Event()
+    async def run_tick(*args):
+        ready.set()
+    tick = AsyncMock(side_effect=run_tick)
+    monkeypatch.setattr(scheduler, "tick", tick)
+    engine = create_db_engine(Settings())
+    worker = asyncio.create_task(scheduler.run_scheduler(AsyncMock(), sessions, engine, stop))
+    try:
+        await asyncio.wait_for(ready.wait(), timeout=5)
+        with pytest.raises(RuntimeError, match="уже запущен"):
+            await scheduler.run_scheduler(AsyncMock(), sessions, engine, asyncio.Event())
+    finally:
+        stop.set()
+        try:
+            await asyncio.wait_for(worker, timeout=5)
+            await scheduler.run_scheduler(AsyncMock(), sessions, engine, stop)
+        finally:
+            await engine.dispose()
+    assert tick.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_scheduler_continues_after_tick_failure(sessions, monkeypatch):
+    import asyncio
+    from bot import scheduler
+
+    stop = asyncio.Event()
+    attempts = 0
+    async def run_tick(*args):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("temporary tick failure")
+        stop.set()
+    monkeypatch.setattr(scheduler, "tick", run_tick)
+    monkeypatch.setattr(scheduler, "SCHEDULER_LOCK_ID", uuid4().int % (2**60))
+    monkeypatch.setattr(scheduler, "POLL_INTERVAL", 0.01)
+    engine = create_db_engine(Settings())
+    try:
+        await asyncio.wait_for(scheduler.run_scheduler(AsyncMock(), sessions, engine, stop), timeout=5)
+    finally:
+        await engine.dispose()
+    assert attempts == 2
+
+
+@pytest.mark.asyncio
+async def test_scheduler_delivers_without_polling_and_deduplicates_after_restart(sessions, monkeypatch):
+    import asyncio
+    from bot import reports, scheduler
+
+    now = datetime.now(UTC)
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+    monkeypatch.setattr(reports, "datetime", Clock)
+    monkeypatch.setattr(scheduler, "SCHEDULER_LOCK_ID", uuid4().int % (2**60))
+    async with sessions.begin() as session:
+        user = await upsert_user(session, telegram_id=1001, first_name="Анна", username=None)
+        session.add(TermsVersion(version="scheduler-test", url_terms="https://example.org/t",
+                                 url_privacy="https://example.org/p", is_current=True))
+        await session.flush()
+        user.terms_version = "scheduler-test"
+        user.terms_accepted_at = now
+        await create_task(session, user_id=1001, title="Напоминание", due_at=now)
+    bot = AsyncMock()
+    engine = create_db_engine(Settings())
+    try:
+        for _ in range(2):
+            stop = asyncio.Event()
+            async def one_tick(bot, factory):
+                await reports.tick(bot, factory)
+                stop.set()
+            monkeypatch.setattr(scheduler, "tick", one_tick)
+            await asyncio.wait_for(scheduler.run_scheduler(bot, sessions, engine, stop), timeout=5)
+    finally:
+        await engine.dispose()
+    bot.send_message.assert_awaited_once()
+    assert bot.send_message.await_args.args[0] == 1001

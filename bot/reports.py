@@ -1,4 +1,3 @@
-import asyncio
 import logging
 from datetime import UTC, datetime, time, timedelta
 from zoneinfo import ZoneInfo
@@ -93,13 +92,3 @@ async def tick(bot: Bot, sessions) -> None:
                 await deliver(bot, sessions, user.telegram_id, f"report:{label}:{local.date()}", now, "\n".join(lines))
             except TelegramAPIError as error:
                 logger.warning("Отчёт не отправлен: %s", type(error).__name__)
-
-
-async def run_reports(bot: Bot, sessions) -> None:
-    # ponytail: один цикл polling на установку. При росте нагрузки вынести доставку в воркер.
-    while True:
-        try:
-            await tick(bot, sessions)
-        except Exception:
-            logger.exception("Не удалось обработать расписание")
-        await asyncio.sleep(30)

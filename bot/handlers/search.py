@@ -12,6 +12,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from bot.handlers.tasks import PAGE_SIZE, STATUSES, TaskNavigation
+from bot.menu import keyboard
 from core.config import BotSettings
 from core.services.llm_requests import record_parse_result
 from core.services.search import SearchFilters, find_tasks, parse_search
@@ -68,14 +69,21 @@ async def show_results(message: Message, session_factory, *, user_id: int, data:
     await message.answer("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows) if rows else None)
 
 
+async def ask_search(message: Message, state: FSMContext, prompt: str) -> None:
+    await state.update_data(menu_command="search", menu_section="Задачи", ai_input=None)
+    await state.set_state("menu:waiting")
+    await message.answer(prompt, reply_markup=keyboard("Задачи"))
+
+
 @router.message(Command("search"))
 async def search_tasks(
     message: Message, command: CommandObject, settings: BotSettings,
     state: FSMContext, session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     query = (command.args or "").strip()
+    await state.update_data(ai_input=None)
     if not query:
-        await message.answer("Напиши запрос, например «покажи просроченные задачи про документы».")
+        await ask_search(message, state, "Напиши запрос, например «покажи просроченные задачи про документы».")
         return
     if not settings.gemini_api_key.get_secret_value():
         await message.answer("Поиск на естественном языке пока недоступен: нужен ключ Gemini.")
@@ -92,16 +100,12 @@ async def search_tasks(
     except (ClientError, TimeoutError, ValueError, KeyError, IndexError, TypeError) as error:
         await record_parse_result(session_factory, settings, user_id=user.telegram_id, from_voice=False,
             duration_ms=int((perf_counter() - started) * 1000), error_type=type(error).__name__)
-        await state.update_data(menu_command="search")
-        await state.set_state("menu:waiting")
-        await message.answer("Не удалось разобрать запрос. Отправь его ещё раз или нажми «Отмена ввода».")
+        await ask_search(message, state, "Не удалось разобрать запрос. Отправь его ещё раз или нажми «Отмена ввода».")
         return
     await record_parse_result(session_factory, settings, user_id=user.telegram_id, from_voice=False,
         duration_ms=int((perf_counter() - started) * 1000))
     if filters.kind == "unclear":
-        await state.update_data(menu_command="search")
-        await state.set_state("menu:waiting")
-        await message.answer("Уточни, какие задачи найти. Например, «невыполненные задачи на завтра».")
+        await ask_search(message, state, "Уточни, какие задачи найти. Например, «невыполненные задачи на завтра».")
         return
     await state.set_state(None)
     await state.update_data(menu_command=None)

@@ -13,7 +13,6 @@ from bot.handlers.menu import router as menu_router
 from bot.handlers.search import router as search_router
 from bot.handlers.start import router
 from bot.handlers.tasks import router as tasks_router
-from bot.reports import run_reports
 from bot.terms_middleware import TermsMiddleware
 from core.config import BotSettings
 from core.database import create_db_engine
@@ -51,7 +50,6 @@ async def main() -> None:
     dispatcher.include_router(drafts_router)
 
     logger.info("Запускаем Telegram-бота в режиме polling")
-    reports = asyncio.create_task(run_reports(bot, session_factory))
     log_cleanup = asyncio.create_task(clear_logs_monthly(log_file))
     try:
         await dispatcher.start_polling(
@@ -59,11 +57,9 @@ async def main() -> None:
             close_bot_session=False,
         )      #!!!!!!!!!!!!!!!!!1
     finally:
-        reports.cancel()
         log_cleanup.cancel()
-        for task in (reports, log_cleanup):
-            with suppress(asyncio.CancelledError):
-                await task
+        with suppress(asyncio.CancelledError):
+            await log_cleanup
         await storage.close()
         await bot.session.close()
         await engine.dispose()

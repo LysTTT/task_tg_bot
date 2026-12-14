@@ -55,8 +55,8 @@ async def clear_logs_monthly(handler: MonthlyFileHandler) -> None:
         await asyncio.sleep((next_month - now).total_seconds())
 
 
-def setup_logging() -> MonthlyFileHandler:
-    log_file = MonthlyFileHandler(LOG_PATH)
+def setup_logging(path: Path = LOG_PATH) -> MonthlyFileHandler:
+    log_file = MonthlyFileHandler(path)
     formatter = logging.Formatter(
         "%(asctime)s | %(levelname)s | %(name)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
