@@ -8,8 +8,8 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from core.models import Task, TaskStatus
-from core.services.tasks import change_status, get_task, postpone_task
+from core.models import Recurrence, Task, TaskStatus
+from core.services.tasks import change_status, get_task, postpone_task, set_recurrence
 from core.services.users import get_user
 
 router = Router()
@@ -31,6 +31,7 @@ USER_STATUSES = (
 ACTIVE = (TaskStatus.NEW, TaskStatus.IN_PROGRESS, TaskStatus.POSTPONED, TaskStatus.OVERDUE)
 LISTS = ("today", "tomorrow", "week", "overdue", "completed", "all", "search")
 PAGE_SIZE = 8
+RECURRENCES = {Recurrence.DAILY: "Каждый день", Recurrence.WEEKLY: "Каждую неделю", Recurrence.MONTHLY: "Каждый месяц"}
 
 
 class TaskAction(CallbackData, prefix="task"):
@@ -49,9 +50,15 @@ class PostponeTask(CallbackData, prefix="postpone"):
     period: str
 
 
+class RecurrenceAction(CallbackData, prefix="repeat"):
+    task_id: int
+    rule: str
+
+
 def card(task: Task, zone: ZoneInfo) -> str:
     deadline = task.due_at.astimezone(zone).strftime("%d.%m.%Y %H:%M") if task.due_at else "без срока"
-    return f"Задача №{task.id}\n{task.title}\nСтатус: {STATUSES[task.status]}\nСрок: {deadline}"
+    repeat = f"\nПовтор: {RECURRENCES[task.recurrence]}" if task.recurrence else ""
+    return f"Задача №{task.id}\n{task.title}\nСтатус: {STATUSES[task.status]}\nСрок: {deadline}{repeat}"
 
 
 def keyboard(task: Task) -> InlineKeyboardMarkup:
@@ -70,7 +77,47 @@ def keyboard(task: Task) -> InlineKeyboardMarkup:
             ).pack())
             for label, period in (("На час", "hour"), ("На день", "day"))
         ])
+        rows.append([InlineKeyboardButton(
+            text="Повторение", callback_data=RecurrenceAction(task_id=task.id, rule="choose").pack(),
+        )])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(RecurrenceAction.filter())
+async def configure_recurrence(
+    callback: CallbackQuery, callback_data: RecurrenceAction,
+    session_factory: async_sessionmaker[AsyncSession],
+):
+    if callback_data.rule not in ("choose", "off", *RECURRENCES) or not 0 < callback_data.task_id < 2**63:
+        await callback.answer("Действие недоступно.", show_alert=True)
+        return
+    try:
+        async with session_factory.begin() as session:
+            task = await get_task(session, user_id=callback.from_user.id,
+                                  task_id=callback_data.task_id, lock=True)
+            user = await get_user(session, callback.from_user.id)
+            if task is None or user is None or task.status not in ACTIVE:
+                await callback.answer("Активная задача не найдена.", show_alert=True)
+                return
+            if callback_data.rule != "choose":
+                rule = None if callback_data.rule == "off" else Recurrence(callback_data.rule)
+                task = await set_recurrence(session, user_id=user.telegram_id, task_id=task.id, rule=rule)
+    except ValueError as error:
+        await callback.answer(str(error), show_alert=True)
+        return
+    await callback.answer()
+    if not isinstance(callback.message, Message):
+        return
+    if callback_data.rule == "choose":
+        rows = [[InlineKeyboardButton(text=label, callback_data=RecurrenceAction(
+            task_id=task.id, rule=rule,
+        ).pack())] for rule, label in (*RECURRENCES.items(), ("off", "Отключить повторение"))]
+        rows.append([InlineKeyboardButton(text="Назад к задаче", callback_data=TaskNavigation(
+            action="task", number=task.id,
+        ).pack())])
+        await callback.message.edit_reply_markup(reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    else:
+        await callback.message.edit_text(card(task, ZoneInfo(user.timezone)), reply_markup=keyboard(task))
 
 
 @router.callback_query(PostponeTask.filter())
@@ -149,6 +196,8 @@ async def set_deadline(message: Message, command: CommandObject, session_factory
         task = await get_task(session, user_id=message.from_user.id, task_id=task_id, lock=True)
         if task is not None and user is not None:
             zone = ZoneInfo(user.timezone)
+            if local_time is None:
+                await set_recurrence(session, user_id=user.telegram_id, task_id=task.id, rule=None)
             task.due_at = local_time.replace(tzinfo=zone).astimezone(UTC) if local_time else None
             if task.status == TaskStatus.OVERDUE:
                 await change_status(session, user_id=user.telegram_id, task_id=task.id, status=TaskStatus.NEW)
@@ -252,14 +301,25 @@ async def update_task(callback: CallbackQuery, callback_data: TaskAction, sessio
             task_id=callback_data.task_id, status=callback_data.status,
         )
         user = await get_user(session, callback.from_user.id)
+        following = None
+        if task is not None and task.recurrence and task.status == TaskStatus.COMPLETED:
+            following = await session.scalar(select(Task).where(
+                Task.user_id == callback.from_user.id, Task.creation_key == f"recurrence:{task.id}",
+            ))
     if task is None or user is None:
         await callback.answer("Задача не найдена.", show_alert=True)
         return
     await callback.answer("Статус сохранён.")
     if isinstance(callback.message, Message):
         new_text = card(task, ZoneInfo(user.timezone))
+        markup = keyboard(task)
+        if following is not None:
+            markup.inline_keyboard.append([InlineKeyboardButton(
+                text=f"Следующий повтор №{following.id}",
+                callback_data=TaskNavigation(action="task", number=following.id).pack(),
+            )])
         if callback.message.text != new_text:
-            await callback.message.edit_text(new_text, reply_markup=keyboard(task))
+            await callback.message.edit_text(new_text, reply_markup=markup)
 
 
 @router.message(F.document | F.photo | F.video | F.animation | F.audio | F.video_note)

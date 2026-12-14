@@ -1,23 +1,35 @@
-from datetime import datetime
+from datetime import UTC, datetime, time
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.models import Task, TaskEvent, TaskStatus
+from core.models import Recurrence, Task, TaskEvent, TaskStatus, User
+from core.services.recurrence import next_occurrence
 
 
 async def create_task(
     session: AsyncSession, *, user_id: int, title: str,
     due_at: datetime | None = None, creation_key: str | None = None,
+    recurrence: Recurrence | None = None, recurrence_day: int | None = None,
+    recurrence_time: time | None = None,
 ) -> Task:
     title = title.strip()
     if not title:
         raise ValueError("Название задачи не должно быть пустым.")
 
+    if recurrence is not None:
+        if due_at is None or due_at.tzinfo is None:
+            raise ValueError("Для повторяющейся задачи нужен срок с часовым поясом.")
+        user = await session.get(User, user_id)
+        local = due_at.astimezone(ZoneInfo(user.timezone))
+        recurrence_day = recurrence_day or local.day
+        recurrence_time = recurrence_time or local.time()
     statement = insert(Task).values(
         user_id=user_id, title=title, status=TaskStatus.NEW,
-        due_at=due_at, creation_key=creation_key,
+        due_at=due_at, creation_key=creation_key, recurrence=recurrence,
+        recurrence_day=recurrence_day, recurrence_time=recurrence_time,
     ).on_conflict_do_nothing(constraint="uq_tasks_user_creation_key").returning(Task)
     task = await session.scalar(statement)
     if task is None:
@@ -42,6 +54,18 @@ async def change_status(
     if task is not None and task.status != status:
         session.add(TaskEvent(task_id=task.id, old_status=task.status, new_status=status))
         task.status = status
+        if status == TaskStatus.COMPLETED and task.recurrence is not None:
+            user = await session.get(User, user_id)
+            due_at = next_occurrence(
+                task.due_at, task.recurrence, ZoneInfo(user.timezone),
+                month_day=task.recurrence_day, local_time=task.recurrence_time,
+                now=datetime.now(UTC),
+            )
+            await create_task(
+                session, user_id=user_id, title=task.title, due_at=due_at,
+                creation_key=f"recurrence:{task.id}", recurrence=task.recurrence,
+                recurrence_day=task.recurrence_day, recurrence_time=task.recurrence_time,
+            )
     return task
 
 
@@ -57,4 +81,24 @@ async def postpone_task(
         return None
     task.due_at = due_at
     await change_status(session, user_id=user_id, task_id=task_id, status=TaskStatus.POSTPONED)
+    return task
+
+
+async def set_recurrence(
+    session: AsyncSession, *, user_id: int, task_id: int, rule: Recurrence | None,
+) -> Task | None:
+    task = await get_task(session, user_id=user_id, task_id=task_id, lock=True)
+    if task is None or (rule is not None and task.status in (TaskStatus.COMPLETED, TaskStatus.CANCELLED)):
+        return None
+    if rule is not None and task.due_at is None:
+        raise ValueError("Сначала задай срок задачи через кнопку «Изменить срок».")
+    task.recurrence = rule
+    if rule is not None:
+        user = await session.get(User, user_id)
+        local = task.due_at.astimezone(ZoneInfo(user.timezone))
+        task.recurrence_day = local.day
+        task.recurrence_time = local.time()
+    else:
+        task.recurrence_day = None
+        task.recurrence_time = None
     return task

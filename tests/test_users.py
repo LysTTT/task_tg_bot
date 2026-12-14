@@ -284,6 +284,25 @@ async def test_plain_text_uses_gemini_before_creating_task(sessions, monkeypatch
             ))
             assert "Срок: 18.12.2026 18:00" in send.await_args.args[1].text
             assert parse.await_count == 2
+            for index, rule in enumerate(("choose", "daily", "off"), 40):
+                callback_data = tasks.RecurrenceAction(
+                    task_id=int(open_button.text.split("№")[1]), rule=rule,
+                ).pack()
+                await dispatcher.feed_update(bot, Update(
+                    update_id=index,
+                    callback_query={
+                        "id": f"recurrence-{index}", "from": sender, "chat_instance": "test",
+                        "message": {**message, "message_id": 20, "text": listing.text},
+                        "data": callback_data,
+                    },
+                ))
+                response = send.await_args.args[1]
+                if rule == "choose":
+                    assert response.reply_markup.inline_keyboard[0][0].text == "Каждый день"
+                elif rule == "daily":
+                    assert "Повтор: Каждый день" in response.text
+                else:
+                    assert "Повтор:" not in response.text
 
             for index in (30, 32):
                 await dispatcher.feed_update(bot, Update(
@@ -374,3 +393,52 @@ async def test_saving_same_draft_keeps_task_and_event_unique(sessions):
         assert await session.scalar(select(func.count()).select_from(TaskEvent)) == 1
         other = await create_task(session, user_id=1001, title="Купить хлеб")
         assert other.id != task_id
+
+
+@pytest.mark.asyncio
+async def test_recurring_completion_is_atomic_and_next_task_is_unique(sessions):
+    from datetime import timedelta
+    from core.models import Recurrence
+    from core.services.tasks import set_recurrence
+
+    due = datetime.now(UTC).replace(hour=15, minute=0, second=0, microsecond=0) + timedelta(days=2)
+    async with sessions.begin() as session:
+        await upsert_user(session, telegram_id=1001, first_name="Анна", username=None)
+        task = await create_task(session, user_id=1001, title="Полить цветы", due_at=due,
+                                 recurrence=Recurrence.DAILY)
+        task_id = task.id
+
+    with pytest.raises(RuntimeError):
+        async with sessions.begin() as session:
+            await change_status(session, user_id=1001, task_id=task_id, status=TaskStatus.COMPLETED)
+            raise RuntimeError("rollback")
+    async with sessions.begin() as session:
+        assert await session.scalar(select(func.count()).select_from(Task)) == 1
+        assert (await session.get(Task, task_id)).status == TaskStatus.NEW
+        await change_status(session, user_id=1001, task_id=task_id, status=TaskStatus.COMPLETED)
+    async with sessions.begin() as session:
+        await change_status(session, user_id=1001, task_id=task_id, status=TaskStatus.COMPLETED)
+        assert await session.scalar(select(func.count()).select_from(Task)) == 2
+        child = await session.scalar(select(Task).where(Task.creation_key == f"recurrence:{task_id}"))
+        assert child.due_at == due + timedelta(days=1)
+        assert child.status == TaskStatus.NEW
+        assert child.recurrence == Recurrence.DAILY
+        assert await session.scalar(select(func.count()).select_from(TaskEvent)) == 3
+        await set_recurrence(session, user_id=1001, task_id=child.id, rule=None)
+        await change_status(session, user_id=1001, task_id=child.id, status=TaskStatus.COMPLETED)
+        assert await session.scalar(select(func.count()).select_from(Task)) == 2
+
+
+@pytest.mark.asyncio
+async def test_recurrence_rejects_task_without_deadline_and_foreign_owner(sessions):
+    from core.models import Recurrence
+    from core.services.tasks import set_recurrence
+
+    async with sessions.begin() as session:
+        await upsert_user(session, telegram_id=1001, first_name="Анна", username=None)
+        task = await create_task(session, user_id=1001, title="Полить цветы")
+        task_id = task.id
+    async with sessions.begin() as session:
+        assert await set_recurrence(session, user_id=1002, task_id=task_id, rule=Recurrence.DAILY) is None
+        with pytest.raises(ValueError):
+            await set_recurrence(session, user_id=1001, task_id=task_id, rule=Recurrence.DAILY)

@@ -12,6 +12,7 @@ class TaskDraft(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
     kind: Literal["task", "not_task", "unclear_deadline"]
+    recurrence: Literal["daily", "weekly", "monthly"] | None = None
     title: str = Field(max_length=500)
     due_at: AwareDatetime | None = Field(strict=True)
 
@@ -21,6 +22,10 @@ class TaskDraft(BaseModel):
             raise ValueError("Название нужно только для задачи.")
         if self.due_at is not None and self.kind != "task":
             raise ValueError("Срок допустим только для задачи с понятным временем.")
+        if self.kind == "not_task" and self.recurrence is not None:
+            raise ValueError("Для сообщения без задачи повторение недопустимо.")
+        if self.kind == "task" and self.recurrence is not None and self.due_at is None:
+            raise ValueError("Повторяющейся задаче нужен первый срок.")
         return self
 
 
@@ -36,6 +41,10 @@ async def parse_task(
             "kind=not_task, пустой title и due_at=null. "
             "Для задачи верни kind=task и краткое русское название действия без срока. "
             "Если срока в сообщении нет, верни due_at=null. "
+            "Выдели явное повторение каждый день, каждую неделю или каждый месяц в recurrence "
+            "как daily, weekly или monthly. Для разовой задачи верни recurrence=null. "
+            "У повторяющейся задачи due_at — первый будущий срок с учётом текущего времени. "
+            "Если для повторения не хватает времени или дня недели/месяца, верни unclear_deadline. "
             "Если переданы исходная задача и уточнение, примени уточнение к исходной задаче. "
             "Последнее уточнение срока имеет приоритет. Просьба без срока удаляет срок. "
             f"Сейчас {now.isoformat()}, часовой пояс пользователя {timezone}. "
@@ -54,10 +63,11 @@ async def parse_task(
                 "type": "OBJECT",
                 "properties": {
                     "kind": {"type": "STRING", "enum": ["task", "not_task", "unclear_deadline"]},
+                    "recurrence": {"type": "STRING", "enum": ["daily", "weekly", "monthly"], "nullable": True},
                     "title": {"type": "STRING"},
                     "due_at": {"type": "STRING", "nullable": True},
                 },
-                "required": ["kind", "title", "due_at"],
+                "required": ["kind", "title", "due_at", "recurrence"],
             },
         },
     }

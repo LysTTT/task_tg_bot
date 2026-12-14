@@ -12,8 +12,9 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from bot.handlers.tasks import card, keyboard
+from bot.handlers.tasks import RECURRENCES, card, keyboard
 from core.config import BotSettings
+from core.models import Recurrence
 from core.services.gemini import TaskDraft, parse_task
 from core.services.speech import transcribe_voice
 from core.services.tasks import create_task
@@ -88,12 +89,13 @@ async def prepare_draft(
         "draft": draft.model_dump_json(),
     })
     deadline = draft.due_at.astimezone(zone).strftime("%d.%m.%Y %H:%M") if draft.due_at else "без срока"
+    repeat = f"\nПовтор: {RECURRENCES[Recurrence(draft.recurrence)]}" if draft.recurrence else ""
     transcript = ""
     if from_voice:
         preview = text if len(text) <= 3000 else text[:3000] + "…"
         transcript = f"Распознано: {preview}\n\n"
     await message.answer(
-        f"{transcript}Черновик\n{draft.title}\nСрок: {deadline}\nПроверь данные и сохрани задачу.",
+        f"{transcript}Черновик\n{draft.title}\nСрок: {deadline}{repeat}\nПроверь данные и сохрани задачу.",
         reply_markup=buttons("save_ai", nonce, "Сохранить"),
     )
 
@@ -205,7 +207,7 @@ async def edit(callback: CallbackQuery, state: FSMContext) -> None:
         return
     draft = TaskDraft.model_validate_json(data["draft"])
     await state.update_data(ai_input={
-        "text": f"{draft.title}. Срок: {draft.due_at.isoformat() if draft.due_at else 'без срока'}",
+        "text": f"{draft.title}. Срок: {draft.due_at.isoformat() if draft.due_at else 'без срока'}. Повтор: {draft.recurrence or 'нет'}",
         "expires": time() + DRAFT_LIFETIME,
     })
     await callback.answer()
@@ -242,6 +244,7 @@ async def save(
                 session, user_id=user.telegram_id, title=draft.title,
                 due_at=draft.due_at.astimezone(UTC) if draft.due_at else None,
                 creation_key=data["nonce"],
+                recurrence=Recurrence(draft.recurrence) if draft.recurrence else None,
             )
     await state.update_data(ai_task={}, ai_input=None)
     if user is None:

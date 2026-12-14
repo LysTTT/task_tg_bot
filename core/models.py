@@ -3,6 +3,8 @@ from enum import StrEnum
 
 from sqlalchemy import (
     BigInteger,
+    CheckConstraint,
+    Integer,
     Boolean,
     DateTime,
     Enum,
@@ -86,9 +88,28 @@ def _task_status_type(name: str) -> Enum:
     )
 
 
+class Recurrence(StrEnum):
+    DAILY = "daily"
+    WEEKLY = "weekly"
+    MONTHLY = "monthly"
+
+
 class Task(Base):
     __tablename__ = "tasks"
-    __table_args__ = (UniqueConstraint("user_id", "creation_key", name="uq_tasks_user_creation_key"),)
+    __table_args__ = (
+        UniqueConstraint("user_id", "creation_key", name="uq_tasks_user_creation_key"),
+        CheckConstraint(
+            "recurrence IS NULL OR (due_at IS NOT NULL AND recurrence_day BETWEEN 1 AND 31 "
+            "AND recurrence_day IS NOT NULL AND recurrence_time IS NOT NULL)",
+            name="ck_tasks_recurrence_schedule",
+        ),
+    )
+    recurrence: Mapped[Recurrence | None] = mapped_column(Enum(
+        Recurrence, name="task_recurrence", native_enum=False, create_constraint=True,
+        values_callable=lambda rules: [rule.value for rule in rules],
+    ))
+    recurrence_day: Mapped[int | None] = mapped_column(Integer)
+    recurrence_time: Mapped[time | None] = mapped_column(Time)
 
     creation_key: Mapped[str | None] = mapped_column(Text)
 
