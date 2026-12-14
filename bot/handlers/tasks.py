@@ -65,6 +65,8 @@ class RecurrenceAction(CallbackData, prefix="repeat"):
 def card(task: Task, zone: ZoneInfo) -> str:
     deadline = task.due_at.astimezone(zone).strftime("%d.%m.%Y %H:%M") if task.due_at else "без срока"
     repeat = f"\nПовтор: {RECURRENCES[task.recurrence]}" if task.recurrence else ""
+    if task.recurrence == Recurrence.MONTHLY:
+        repeat += f" ({task.recurrence_day}-го числа)"
     return f"Задача №{task.id}\n{task.title}\nСтатус: {STATUSES[task.status]}\nСрок: {deadline}{repeat}"
 
 

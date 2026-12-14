@@ -23,6 +23,8 @@ async def create_task(
         if due_at is None or due_at.tzinfo is None:
             raise ValueError("Для повторяющейся задачи нужен срок с часовым поясом.")
         user = await session.get(User, user_id)
+        if user is None:
+            raise ValueError("Профиль не найден.")
         local = due_at.astimezone(ZoneInfo(user.timezone))
         recurrence_day = recurrence_day or local.day
         recurrence_time = recurrence_time or local.time()

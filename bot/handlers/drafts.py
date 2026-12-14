@@ -100,6 +100,9 @@ async def prepare_draft(
     })
     deadline = draft.due_at.astimezone(zone).strftime("%d.%m.%Y %H:%M") if draft.due_at else "без срока"
     repeat = f"\nПовтор: {RECURRENCES[Recurrence(draft.recurrence)]}" if draft.recurrence else ""
+    if draft.recurrence == "monthly":
+        day = draft.recurrence_day or draft.due_at.astimezone(zone).day
+        repeat += f" ({day}-го числа)"
     transcript = ""
     if from_voice:
         preview = text if len(text) <= 3000 else text[:3000] + "…"
@@ -217,7 +220,7 @@ async def edit(callback: CallbackQuery, state: FSMContext) -> None:
         return
     draft = TaskDraft.model_validate_json(data["draft"])
     await state.update_data(ai_input={
-        "text": f"{draft.title}. Срок: {draft.due_at.isoformat() if draft.due_at else 'без срока'}. Повтор: {draft.recurrence or 'нет'}",
+        "text": f"{draft.title}. Срок: {draft.due_at.isoformat() if draft.due_at else 'без срока'}. Повтор: {draft.recurrence or 'нет'}. Число месяца: {draft.recurrence_day}",
         "expires": time() + DRAFT_LIFETIME,
     })
     await callback.answer()
@@ -255,6 +258,7 @@ async def save(
                 due_at=draft.due_at.astimezone(UTC) if draft.due_at else None,
                 creation_key=data["nonce"],
                 recurrence=Recurrence(draft.recurrence) if draft.recurrence else None,
+                recurrence_day=draft.recurrence_day,
             )
     await state.update_data(ai_task={}, ai_input=None)
     if user is None:

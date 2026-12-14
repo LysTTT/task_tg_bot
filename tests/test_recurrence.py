@@ -28,3 +28,15 @@ def test_daily_time_recovers_after_spring_clock_change():
         local_time=time(2, 30), now=first)
     assert second.astimezone(zone) == datetime(2027, 3, 29, 2, 30, tzinfo=zone)
     assert second.tzinfo == UTC
+
+
+def test_monthly_draft_keeps_day_missing_in_first_month():
+    from core.services.gemini import TaskDraft
+    draft = TaskDraft.model_validate_json(
+        '{"kind":"task","title":"Оплатить счёт","due_at":"2027-02-28T09:00:00+03:00",'
+        '"recurrence":"monthly","recurrence_day":31}'
+    )
+    assert draft.recurrence_day == 31
+    result = next_occurrence(draft.due_at, Recurrence.MONTHLY, ZoneInfo("Europe/Moscow"),
+        month_day=draft.recurrence_day, local_time=time(9), now=draft.due_at)
+    assert result == datetime(2027, 3, 31, 9, tzinfo=ZoneInfo("Europe/Moscow"))
