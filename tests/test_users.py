@@ -698,3 +698,245 @@ async def test_scheduler_delivers_without_polling_and_deduplicates_after_restart
         await engine.dispose()
     bot.send_message.assert_awaited_once()
     assert bot.send_message.await_args.args[0] == 1001
+
+
+@pytest.mark.asyncio
+async def test_team_assignment_full_cycle_permissions_and_notifications(sessions):
+    from core.models import Assignment, AssignmentStatus, Notification, TeamMember
+    from core.services.teams import (
+        create_team,
+        join_team,
+        create_assignment,
+        transition_assignment,
+        get_assignment,
+    )
+    from bot.notifications import send_notifications
+
+    async with sessions.begin() as session:
+        session.add(
+            TermsVersion(
+                version="teams-test",
+                url_terms="https://example.org/t",
+                url_privacy="https://example.org/p",
+                is_current=True,
+            )
+        )
+        await session.flush()
+        for user_id in (1001, 1002, 1003):
+            user = await upsert_user(
+                session, telegram_id=user_id, first_name="Участник", username=None
+            )
+            user.terms_version = "teams-test"
+            user.terms_accepted_at = datetime.now(UTC)
+        team = await create_team(
+            session, owner_id=1001, name="Проект", password="test-password"
+        )
+        number = team.id
+    async with sessions.begin() as session:
+        with pytest.raises(ValueError):
+            await join_team(session, user_id=1002, team_id=number, password="wrong")
+        await join_team(session, user_id=1002, team_id=number, password="test-password")
+        await join_team(session, user_id=1002, team_id=number, password="test-password")
+        assert await session.scalar(select(func.count()).select_from(TeamMember)) == 2
+        item = await create_assignment(
+            session,
+            issuer_id=1001,
+            assignee_id=1002,
+            team_id=number,
+            title="Сдать отчёт",
+            creation_key="test",
+        )
+        item_id = item.id
+        repeated = await create_assignment(
+            session,
+            issuer_id=1001,
+            assignee_id=1002,
+            team_id=number,
+            title="Повтор",
+            creation_key="test",
+        )
+        assert repeated.id == item_id
+        with pytest.raises(ValueError):
+            await get_assignment(session, user_id=1003, assignment_id=item_id)
+        with pytest.raises(ValueError):
+            await transition_assignment(
+                session, user_id=1001, assignment_id=item_id, action="accepted"
+            )
+        await transition_assignment(
+            session, user_id=1002, assignment_id=item_id, action="accepted"
+        )
+        await transition_assignment(
+            session, user_id=1002, assignment_id=item_id, action="in_progress"
+        )
+        await transition_assignment(
+            session,
+            user_id=1002,
+            assignment_id=item_id,
+            action="submitted",
+            note="Результат",
+            message_id=1,
+        )
+        with pytest.raises(ValueError):
+            await transition_assignment(
+                session, user_id=1002, assignment_id=item_id, action="completed"
+            )
+        await transition_assignment(
+            session,
+            user_id=1001,
+            assignment_id=item_id,
+            action="revision",
+            note="Добавь выводы",
+            message_id=2,
+        )
+        await transition_assignment(
+            session,
+            user_id=1002,
+            assignment_id=item_id,
+            action="submitted",
+            note="Исправлено",
+            message_id=3,
+        )
+        await transition_assignment(
+            session, user_id=1001, assignment_id=item_id, action="completed"
+        )
+        assert item.status == AssignmentStatus.COMPLETED
+    bot = AsyncMock()
+    await send_notifications(bot, sessions)
+    sent = bot.send_message.await_count
+    assert sent > 0
+    await send_notifications(bot, sessions)
+    assert bot.send_message.await_count == sent
+    async with sessions.begin() as session:
+        await delete_user(session, 1001)
+        assert await session.scalar(select(func.count()).select_from(Assignment)) == 0
+        assert await session.scalar(select(func.count()).select_from(Notification)) == 0
+
+
+@pytest.mark.asyncio
+async def test_team_menu_creates_joins_and_assigns_without_ai(sessions, monkeypatch):
+    from aiogram import Bot, Dispatcher
+    from aiogram.types import Update
+    from bot.handlers import drafts, menu, start, tasks, teams
+    from bot.terms_middleware import TermsMiddleware
+    from core.models import Assignment, Team
+
+    async with sessions.begin() as session:
+        session.add(
+            TermsVersion(
+                version="team-menu",
+                url_terms="https://example.org/t",
+                url_privacy="https://example.org/p",
+                is_current=True,
+            )
+        )
+        await session.flush()
+        for number in (1001, 1002):
+            user = await upsert_user(
+                session, telegram_id=number, first_name="Участник", username=None
+            )
+            user.terms_version = "team-menu"
+            user.terms_accepted_at = datetime.now(UTC)
+    transport = AsyncMock()
+    redis = AsyncMock()
+    redis.eval.return_value = 1
+    ai = AsyncMock()
+    monkeypatch.setattr(drafts, "parse_task", ai)
+    dispatcher = Dispatcher(session_factory=sessions, redis=redis)
+    dispatcher.message.outer_middleware(TermsMiddleware())
+    dispatcher.callback_query.outer_middleware(TermsMiddleware())
+    routers = (start.router, menu.router, teams.router, tasks.router, drafts.router)
+    dispatcher.include_routers(*routers)
+
+    async def send(bot, number, text, index):
+        await dispatcher.feed_update(
+            bot,
+            Update(
+                update_id=index,
+                message={
+                    "message_id": index,
+                    "date": 1794981600,
+                    "chat": {"id": number, "type": "private"},
+                    "from": {"id": number, "is_bot": False, "first_name": "Участник"},
+                    "text": text,
+                },
+            ),
+        )
+
+    try:
+        async with Bot("123456:test") as bot:
+            monkeypatch.setattr(bot.session, "make_request", transport)
+            for index, text in enumerate(
+                ("Создать команду", "Команда теста", "test-password"), 1
+            ):
+                await send(bot, 1001, text, index)
+            async with sessions() as session:
+                team = (await session.scalars(select(Team))).one()
+            await send(bot, 1002, "Вступить в команду", 10)
+            await send(bot, 1002, f"{team.id} test-password", 11)
+            await send(bot, 1001, "Выдать поручение", 12)
+            for index, action in enumerate(
+                (
+                    teams.TeamAction(team_id=team.id, action="assign"),
+                    teams.TeamAction(team_id=team.id, action="recipient", user_id=1002),
+                ),
+                20,
+            ):
+                await dispatcher.feed_update(
+                    bot,
+                    Update(
+                        update_id=index,
+                        callback_query={
+                            "id": str(index),
+                            "from": {
+                                "id": 1001,
+                                "is_bot": False,
+                                "first_name": "Участник",
+                            },
+                            "chat_instance": "test",
+                            "data": action.pack(),
+                            "message": {
+                                "message_id": index,
+                                "date": 1794981600,
+                                "chat": {"id": 1001, "type": "private"},
+                                "text": "Команда",
+                            },
+                        },
+                    ),
+                )
+            await send(bot, 1001, "Подготовить отчёт", 30)
+            await send(bot, 1001, "без срока", 31)
+            ai.assert_not_awaited()
+    finally:
+        dispatcher.sub_routers.clear()
+        for router in routers:
+            router._parent_router = None
+    async with sessions() as session:
+        assignment = (await session.scalars(select(Assignment))).one()
+        assert assignment.issuer_id == 1001 and assignment.assignee_id == 1002
+        assert assignment.title == "Подготовить отчёт"
+
+
+@pytest.mark.asyncio
+async def test_notification_retries_after_transient_telegram_error(sessions):
+    from datetime import timedelta
+    from core.models import Notification
+    from core.services.teams import create_assignment
+    from bot.notifications import send_notifications
+
+    async with sessions.begin() as session:
+        session.add(TermsVersion(version="retry-team",url_terms="https://example.org/t",url_privacy="https://example.org/p",is_current=True))
+        await session.flush()
+        for number in (1001,1002):
+            user=await upsert_user(session,telegram_id=number,first_name="Участник",username=None)
+            user.terms_version="retry-team"; user.terms_accepted_at=datetime.now(UTC)
+        await create_assignment(session,issuer_id=1001,assignee_id=1002,team_id=0,title="Задача")
+    bot=AsyncMock(); bot.send_message.side_effect=[TimeoutError(),None]
+    await send_notifications(bot,sessions)
+    async with sessions.begin() as session:
+        item=(await session.scalars(select(Notification))).one()
+        assert item.delivered_at is None and item.attempts==1 and item.error_type=="TimeoutError"
+        item.next_attempt_at=datetime.now(UTC)-timedelta(seconds=1)
+    await send_notifications(bot,sessions)
+    async with sessions() as session:
+        item=(await session.scalars(select(Notification))).one()
+        assert item.delivered_at is not None and item.attempts==2

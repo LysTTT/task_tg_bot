@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from bot.handlers.drafts import router as drafts_router
 from bot.handlers.menu import router as menu_router
+from bot.handlers.teams import router as teams_router
 from bot.handlers.search import router as search_router
 from bot.handlers.start import router
 from bot.handlers.tasks import router as tasks_router
@@ -36,6 +37,7 @@ async def main() -> None:
     )
     dispatcher = Dispatcher(
         storage=storage,
+        redis=storage.redis,
         session_factory=session_factory,
         settings=settings,
         events_isolation=storage.create_isolation(lock_kwargs={"timeout": 600}),
@@ -45,6 +47,7 @@ async def main() -> None:
     dispatcher.callback_query.outer_middleware(terms_middleware)
     dispatcher.include_router(router)
     dispatcher.include_router(menu_router)
+    dispatcher.include_router(teams_router)
     dispatcher.include_router(tasks_router)
     dispatcher.include_router(search_router)
     dispatcher.include_router(drafts_router)

@@ -203,7 +203,7 @@ async def show_consent(message: Message, session_factory: async_sessionmaker[Asy
 @router.message(Command("delete_me"))
 async def confirm_delete(message: Message) -> None:
     await message.answer(
-        "Удалить профиль, согласие, задачи и их историю?",
+        "Удалить профиль, согласие, задачи, созданные тобой команды и связанные поручения?",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="Удалить мои данные", callback_data="delete_profile"),
             InlineKeyboardButton(text="Отмена", callback_data="keep_profile"),

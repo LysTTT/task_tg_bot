@@ -8,6 +8,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert
 
 from bot.handlers.tasks import ACTIVE, card, keyboard
+from bot.notifications import send_notifications
 from core.models import Delivery, Task, TaskEvent, TaskStatus, TermsVersion, User
 from core.services.terms import has_current_consent
 
@@ -92,3 +93,5 @@ async def tick(bot: Bot, sessions) -> None:
                 await deliver(bot, sessions, user.telegram_id, f"report:{label}:{local.date()}", now, "\n".join(lines))
             except TelegramAPIError as error:
                 logger.warning("Отчёт не отправлен: %s", type(error).__name__)
+
+    await send_notifications(bot, sessions)
