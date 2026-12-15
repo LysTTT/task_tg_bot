@@ -4,19 +4,34 @@ from zoneinfo import ZoneInfo
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, func
+from aiohttp import ClientError
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from sqlalchemy.dialects.postgresql import insert
 
-from bot.handlers.tasks import ACTIVE, card, keyboard
+from bot.handlers.tasks import ACTIVE, card, keyboard, TaskNavigation
+from bot.messages import telegram_text
+from core.services.admin import settings_values
+from core.services.teams import CLOSED
 from bot.notifications import send_notifications
-from core.models import Delivery, Task, TaskEvent, TaskStatus, TermsVersion, User
+from core.models import (
+    Assignment,
+    Delivery,
+    Notification,
+    Task,
+    TaskEvent,
+    TaskStatus,
+    TermsVersion,
+    User,
+)
 from core.services.terms import has_current_consent
 
 logger = logging.getLogger(__name__)
-OFFSETS = (1440, 60, 30, 0)
 
 
-async def deliver(bot: Bot, sessions, user_id: int, key: str, now: datetime, message: str, markup=None):
+async def deliver(
+    bot: Bot, sessions, user_id: int, key: str, now: datetime, message: str, markup=None
+):
     async with sessions.begin() as session:
         if not await has_current_consent(session, user_id):
             return
@@ -33,65 +48,196 @@ async def deliver(bot: Bot, sessions, user_id: int, key: str, now: datetime, mes
 async def tick(bot: Bot, sessions) -> None:
     now = datetime.now(UTC)
     async with sessions.begin() as session:
-        overdue = (await session.scalars(
-            select(Task).where(
-                Task.status.in_((TaskStatus.NEW, TaskStatus.IN_PROGRESS, TaskStatus.POSTPONED)),
-                Task.due_at <= now,
-            ).limit(500).with_for_update(skip_locked=True)
-        )).all()
+        config = await settings_values(session)
+        grace = timedelta(minutes=config["delivery_grace_minutes"])
+        offsets = config["reminder_offsets"]
+        overdue = (
+            await session.scalars(
+                select(Task)
+                .where(
+                    Task.status.in_(
+                        (TaskStatus.NEW, TaskStatus.IN_PROGRESS, TaskStatus.POSTPONED)
+                    ),
+                    Task.due_at <= now,
+                )
+                .limit(500)
+                .with_for_update(skip_locked=True)
+            )
+        ).all()
         for task in overdue:
-            session.add(TaskEvent(task_id=task.id, old_status=task.status, new_status=TaskStatus.OVERDUE))
+            session.add(
+                TaskEvent(
+                    task_id=task.id,
+                    old_status=task.status,
+                    new_status=TaskStatus.OVERDUE,
+                )
+            )
             task.status = TaskStatus.OVERDUE
         await session.execute(delete(Delivery).where(Delivery.expires_at < now))
-        users = (await session.scalars(
-            select(User).join(TermsVersion, User.terms_version == TermsVersion.version)
-            .where(TermsVersion.is_current.is_(True), User.terms_accepted_at.is_not(None), ~User.is_blocked)
-        )).all()
-        reminders = (await session.scalars(
-            select(Task).where(
-                Task.user_id.in_([user.telegram_id for user in users]),
-                Task.status.in_(ACTIVE),
-                Task.due_at > now - timedelta(minutes=30),
-                Task.due_at <= now + timedelta(days=1),
+        users = (
+            await session.scalars(
+                select(User)
+                .join(TermsVersion, User.terms_version == TermsVersion.version)
+                .where(
+                    TermsVersion.is_current.is_(True),
+                    User.terms_accepted_at.is_not(None),
+                    ~User.is_blocked,
+                )
             )
-        )).all()
-
+        ).all()
+        reminders = (
+            await session.scalars(
+                select(Task).where(
+                    Task.user_id.in_([user.telegram_id for user in users]),
+                    Task.status.in_(ACTIVE),
+                    Task.due_at > now - grace,
+                    Task.due_at <= now + timedelta(minutes=max(offsets)),
+                )
+            )
+        ).all()
+        delegated = (
+            await session.scalars(
+                select(Assignment).where(
+                    Assignment.due_at < now, ~Assignment.status.in_(CLOSED)
+                )
+            )
+        ).all()
+        eligible = {user.telegram_id for user in users}
+        for item in delegated:
+            for recipient in {item.issuer_id, item.assignee_id}:
+                if recipient not in eligible:
+                    continue
+                claimed = await session.scalar(
+                    insert(Delivery)
+                    .values(
+                        user_id=recipient,
+                        key=f"assignment_overdue:{item.id}:{now.date()}",
+                        expires_at=now + timedelta(days=2),
+                    )
+                    .on_conflict_do_nothing()
+                    .returning(Delivery.key)
+                )
+                if claimed:
+                    session.add(
+                        Notification(
+                            user_id=recipient,
+                            assignment_id=item.id,
+                            body=f"Просрочено поручение №{item.id}\n{item.title}",
+                        )
+                    )
     zones = {user.telegram_id: ZoneInfo(user.timezone) for user in users}
     for task in reminders:
-        for minutes in OFFSETS:
+        for minutes in offsets:
             scheduled = task.due_at - timedelta(minutes=minutes)
-            if scheduled <= now < scheduled + timedelta(minutes=30):
+            if scheduled <= now < scheduled + grace:
                 try:
                     await deliver(
-                        bot, sessions, task.user_id,
-                        f"reminder:{task.id}:{scheduled.isoformat()}:{minutes}", now,
-                        "Напоминание\n\n" + card(task, zones[task.user_id]), keyboard(task),
+                        bot,
+                        sessions,
+                        task.user_id,
+                        f"reminder:{task.id}:{scheduled.isoformat()}:{minutes}",
+                        now,
+                        "Напоминание\n\n" + card(task, zones[task.user_id]),
+                        keyboard(task),
                     )
-                except TelegramAPIError as error:
-                    logger.warning("Напоминание не отправлено: %s", type(error).__name__)
-
+                except (TelegramAPIError, ClientError, TimeoutError) as error:
+                    logger.warning(
+                        "Напоминание не отправлено: %s", type(error).__name__
+                    )
     for user in users:
         local = now.astimezone(zones[user.telegram_id])
-        for label, report_time in (("Утренний", user.morning_report_time), ("Вечерний", user.evening_report_time)):
+        for label, kind, report_time in (
+            ("Утренний", "morning", user.morning_report_time),
+            ("Вечерний", "evening", user.evening_report_time),
+        ):
             if report_time is None:
                 continue
-            scheduled = datetime.combine(local.date(), report_time, local.tzinfo).astimezone(UTC)
-            if not scheduled <= now < scheduled + timedelta(minutes=30):
+            scheduled = datetime.combine(
+                local.date(), report_time, local.tzinfo
+            ).astimezone(UTC)
+            if not scheduled <= now < scheduled + grace:
                 continue
             start = datetime.combine(local.date(), time.min, local.tzinfo)
-            end = datetime.combine(local.date() + timedelta(days=1), time.min, local.tzinfo)
+            end = datetime.combine(
+                local.date() + timedelta(days=1), time.min, local.tzinfo
+            )
+            completed_today = (
+                select(TaskEvent.id)
+                .where(
+                    TaskEvent.task_id == Task.id,
+                    TaskEvent.new_status == TaskStatus.COMPLETED,
+                    TaskEvent.created_at >= start,
+                    TaskEvent.created_at < end,
+                )
+                .exists()
+            )
             async with sessions() as session:
-                tasks = (await session.scalars(select(Task).where(
-                    Task.user_id == user.telegram_id,
-                    Task.due_at >= start,
-                    Task.due_at < end,
-                ).order_by(Task.due_at).limit(15))).all()
-            lines = [f"{label} отчёт", *(
-                f"/task {task.id} — {task.title[:140]}" for task in tasks
-            )] if tasks else [f"{label} отчёт", "На сегодня нет задач со сроком."]
+                completed = await session.scalar(
+                    select(func.count())
+                    .select_from(Task)
+                    .where(
+                        Task.user_id == user.telegram_id,
+                        Task.status == TaskStatus.COMPLETED,
+                        completed_today,
+                    )
+                )
+                overdue_count = await session.scalar(
+                    select(func.count())
+                    .select_from(Task)
+                    .where(
+                        Task.user_id == user.telegram_id,
+                        Task.status.in_(ACTIVE),
+                        Task.due_at < now,
+                    )
+                )
+                query = select(Task).where(Task.user_id == user.telegram_id)
+                if kind == "morning":
+                    query = query.where(
+                        Task.due_at >= start, Task.due_at < end, Task.status.in_(ACTIVE)
+                    )
+                else:
+                    query = query.where(
+                        Task.status == TaskStatus.COMPLETED, completed_today
+                    )
+                tasks = list(
+                    await session.scalars(query.order_by(Task.id.desc()).limit(8))
+                )
+            summary = (
+                "\n".join(
+                    f"№{task.id} — {' '.join(task.title.split())[:100]}"
+                    for task in tasks
+                )
+                or "Нет задач."
+            )
+            body = telegram_text(
+                config[f"report_template_{kind}"].format(
+                    date=local.strftime("%d.%m.%Y"),
+                    tasks=summary,
+                    completed=completed,
+                    overdue=overdue_count,
+                )
+            )
+            rows = [
+                [
+                    InlineKeyboardButton(
+                        text=f"Открыть №{task.id}",
+                        callback_data=TaskNavigation(
+                            action="task", number=task.id
+                        ).pack(),
+                    )
+                ]
+                for task in tasks
+            ]
             try:
-                await deliver(bot, sessions, user.telegram_id, f"report:{label}:{local.date()}", now, "\n".join(lines))
-            except TelegramAPIError as error:
+                await deliver(
+                    bot,
+                    sessions,
+                    user.telegram_id,
+                    f"report:{label}:{local.date()}",
+                    now,
+                    body,
+                    InlineKeyboardMarkup(inline_keyboard=rows) if rows else None,
+                )
+            except (TelegramAPIError, ClientError, TimeoutError) as error:
                 logger.warning("Отчёт не отправлен: %s", type(error).__name__)
-
     await send_notifications(bot, sessions)

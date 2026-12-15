@@ -24,6 +24,7 @@ PROFILE_COMMANDS = {
     "settings": start.show_settings,
     "terms": start.show_terms,
     "consent": start.show_consent,
+    "export_consent": start.export_consent,
 }
 
 

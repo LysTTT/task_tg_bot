@@ -336,7 +336,7 @@ async def team_action(
                 lines = [f"Участники команды {team.id}"]
                 for user, role in users[:10]:
                     lines.append(
-                        f"{user.first_name[:60]} · {user.telegram_id} · {role}"
+                        f"{user.first_name[:60]} · {user.telegram_id} · {'Администратор' if role == 'admin' else 'Участник'}"
                     )
                     if member.role == "admin" and user.telegram_id != team.owner_id:
                         rows.append(
@@ -395,7 +395,7 @@ async def team_action(
             else:
                 rows.append([team_button("Выйти из команды", team.id, "leave")])
             await callback.message.answer(
-                f"Команда {team.id}\n{team.name}\nРоль: {member.role}",
+                f"Команда {team.id}\n{team.name}\nРоль: {'Администратор' if member.role == 'admin' else 'Участник'}",
                 reply_markup=markup(rows),
             )
     except ValueError as error:
@@ -834,3 +834,89 @@ async def assignment_note(message: Message, state: FSMContext, session_factory):
             if isinstance(error, ValueError)
             else "Диалог устарел. Открой поручение заново."
         )
+
+
+async def open_assignment_link(message, state, sessions, user_id, payload):
+    if not payload.startswith("assign_"):
+        return False
+    try:
+        _, team_number, recipient = payload.split("_")
+        team_number = positive_id(team_number, 2**31)
+        recipient = positive_id(recipient)
+        async with sessions() as session:
+            await membership(session, user_id, team_number)
+            await membership(session, recipient, team_number)
+        await state.update_data(
+            assignment_key=uuid4().hex, delegated_task=None, start_assignment=None
+        )
+        await chosen_recipient(
+            message, state, sessions, user_id, team_number, recipient
+        )
+    except ValueError:
+        await message.answer(
+            "Ссылка на поручение недоступна. Проверь своё участие в команде."
+        )
+    return True
+
+
+@router.inline_query()
+async def select_inline_recipient(inline_query, session_factory):
+    from aiogram.types import InlineQueryResultArticle, InputTextMessageContent
+    from sqlalchemy import and_
+    from sqlalchemy.orm import aliased
+    from core.services.terms import has_current_consent
+
+    async with session_factory() as session:
+        if not await has_current_consent(session, inline_query.from_user.id):
+            await inline_query.answer([], is_personal=True, cache_time=0)
+            return
+        mine = aliased(TeamMember)
+        query = (
+            select(User, Team)
+            .join(TeamMember, TeamMember.user_id == User.telegram_id)
+            .join(Team, Team.id == TeamMember.team_id)
+            .join(
+                mine,
+                and_(
+                    mine.team_id == Team.id, mine.user_id == inline_query.from_user.id
+                ),
+            )
+        )
+        if inline_query.query.strip():
+            query = query.where(
+                or_(
+                    User.first_name.icontains(
+                        inline_query.query.strip(), autoescape=True
+                    ),
+                    User.username.icontains(
+                        inline_query.query.strip(), autoescape=True
+                    ),
+                )
+            )
+        users = (
+            await session.execute(query.order_by(User.telegram_id, Team.id).limit(10))
+        ).all()
+    me = await inline_query.bot.me()
+    articles = []
+    for user, team in users:
+        articles.append(
+            InlineQueryResultArticle(
+                id=f"{team.id}_{user.telegram_id}",
+                title=f"{user.first_name} · {team.name}"[:100],
+                description=f"Поручение участнику {user.telegram_id}",
+                input_message_content=InputTextMessageContent(
+                    message_text=f"Исполнитель: {user.first_name}. Команда {team.id}."
+                ),
+                reply_markup=markup(
+                    [
+                        [
+                            InlineKeyboardButton(
+                                text="Выдать поручение",
+                                url=f"https://t.me/{me.username}?start=assign_{team.id}_{user.telegram_id}",
+                            )
+                        ]
+                    ]
+                ),
+            )
+        )
+    await inline_query.answer(articles, is_personal=True, cache_time=5)

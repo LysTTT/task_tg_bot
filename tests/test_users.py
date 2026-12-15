@@ -940,3 +940,166 @@ async def test_notification_retries_after_transient_telegram_error(sessions):
     async with sessions() as session:
         item=(await session.scalars(select(Notification))).one()
         assert item.delivered_at is not None and item.attempts==2
+
+
+@pytest.mark.asyncio
+async def test_admin_auth_csrf_audit_and_html_escaping(sessions):
+    import re
+    import httpx
+    from app.web import create_app
+    from core.config import WebSettings
+    from core.models import AdminAudit
+
+    settings=WebSettings(_env_file=None,postgres_user="test",postgres_password="test",postgres_db="test",
+        bot_token="123456:test",admin_password="test-admin-password")
+    app=create_app(settings,sessions)
+    async with sessions.begin() as session:
+        await upsert_user(session,telegram_id=1001,first_name="<script>alert(1)</script>",username=None)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://test") as client:
+        assert (await client.get("/admin")).status_code==401
+        client.auth=httpx.BasicAuth("admin","test-admin-password")
+        response=await client.get("/admin")
+        assert response.status_code==200
+        assert "<script>alert(1)</script>" not in response.text and "&lt;script&gt;" in response.text
+        assert response.headers["x-frame-options"]=="DENY"
+        token=re.search(r'name="csrf" value="([^"]+)"',response.text).group(1)
+        action={"action":"block_user","target":"1001","value":"true"}
+        assert (await client.post("/admin/action",data=action)).status_code==403
+        assert (await client.post("/admin/action",data={**action,"csrf":token})).status_code==303
+        async with sessions() as session:
+            assert (await session.get(User,1001)).is_blocked
+            assert await session.scalar(select(func.count()).select_from(AdminAudit))==1
+        assert (await client.post("/admin/action",data={"csrf":token,"action":"setting","key":"report_template_morning","value":"{bad}"})).status_code==400
+        assert (await client.post("/admin/action",data={"csrf":token,"action":"setting","key":"reminder_offsets","value":"60,0"})).status_code==303
+        assert (await client.get("/admin?view=settings")).status_code==200
+        assert (await client.get("/admin?view=logs&q=../../.env")).status_code==400
+
+
+@pytest.mark.asyncio
+async def test_webhook_rejects_invalid_secret_before_dispatching(sessions):
+    import httpx
+    from app.web import create_app
+    from core.config import WebSettings
+
+    settings=WebSettings(_env_file=None,postgres_user="test",postgres_password="test",postgres_db="test",
+        bot_token="123456:test",webhook_secret="x"*32)
+    app=create_app(settings,sessions)
+    app.state.dispatcher=AsyncMock(); app.state.bot=AsyncMock()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://test") as client:
+        assert (await client.post("/telegram/webhook",json={"update_id":1})).status_code==403
+        assert (await client.post("/telegram/webhook",headers={"X-Telegram-Bot-Api-Secret-Token":"x"*32},json={"update_id":1})).status_code==200
+        app.state.dispatcher.feed_webhook_update.assert_awaited_once()
+        assert (await client.post("/telegram/webhook",headers={"X-Telegram-Bot-Api-Secret-Token":"x"*32},content="bad json")).status_code==400
+
+
+@pytest.mark.asyncio
+async def test_report_templates_distinguish_plan_and_completed(sessions, monkeypatch):
+    from datetime import timedelta
+    from bot import reports
+    from core.services.admin import save_setting
+
+    now = datetime.now(UTC)
+    async with sessions.begin() as session:
+        session.add(TermsVersion(version="reports", url_terms="https://example.org/t", url_privacy="https://example.org/p", is_current=True))
+        await session.flush()
+        user = await upsert_user(session, telegram_id=1001, first_name="Test", username=None)
+        user.terms_version = "reports"
+        user.terms_accepted_at = now
+        user.timezone = "UTC"
+        user.morning_report_time = (now-timedelta(minutes=1)).time().replace(tzinfo=None)
+        user.evening_report_time = user.morning_report_time
+        session.add(Task(user_id=1001, title="active-today", due_at=now+timedelta(minutes=5)))
+        done = Task(user_id=1001, title="done-today", status=TaskStatus.COMPLETED)
+        session.add(done)
+        await session.flush()
+        session.add(TaskEvent(task_id=done.id, old_status=TaskStatus.NEW, new_status=TaskStatus.COMPLETED, created_at=now))
+        await save_setting(session, "reminder_offsets", "0")
+        await save_setting(session, "report_template_morning", "PLAN {tasks}")
+        await save_setting(session, "report_template_evening", "DONE {completed} {tasks}")
+    transport = AsyncMock()
+    await reports.tick(transport, sessions)
+    messages = [call.args[1] for call in transport.send_message.await_args_list]
+    assert any("PLAN" in body and "active-today" in body and "done-today" not in body for body in messages)
+    assert any("DONE 1" in body and "done-today" in body and "active-today" not in body for body in messages)
+    count = transport.send_message.await_count
+    await reports.tick(transport, sessions)
+    assert transport.send_message.await_count == count
+
+
+@pytest.mark.asyncio
+async def test_admin_task_edit_delete_and_terms_reacceptance(sessions):
+    import re
+    import httpx
+    from app.web import create_app
+    from core.config import WebSettings
+    from core.services.admin import publish_terms
+
+    config = WebSettings(_env_file=None, postgres_user="test", postgres_password="test", postgres_db="test", bot_token="123456:test", admin_password="test-admin-password")
+    async with sessions.begin() as session:
+        await publish_terms(session, version="old", url_terms="https://example.org/t", url_privacy="https://example.org/p")
+        await upsert_user(session, telegram_id=1001, first_name="Test", username=None)
+        terms = (await session.scalars(select(TermsVersion))).one()
+        assert await accept_current_terms(session, telegram_id=1001, terms_id=terms.id)
+        task = Task(user_id=1001, title="original")
+        session.add(task)
+        await session.flush()
+        number = task.id
+    app = create_app(config, sessions)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test", auth=("admin", "test-admin-password")) as client:
+        page = await client.get("/admin?view=tasks")
+        token = re.search(r'name="csrf" value="([^"]+)"', page.text).group(1)
+        response = await client.post("/admin/action", data={"csrf": token, "action": "task_edit", "target": number, "title": "edited", "due_at": "2026-12-20T12:00"})
+        assert response.status_code == 303
+        async with sessions() as session:
+            task = await session.get(Task, number)
+            assert task.title == "edited" and task.due_at.hour == 12
+        assert (await client.post("/admin/action", data={"csrf": token, "action": "delete_task", "target": number})).status_code == 400
+        assert (await client.post("/admin/action", data={"csrf": token, "action": "delete_task", "target": number, "confirm": "yes"})).status_code == 303
+        assert (await client.post("/admin/action", data={"csrf": token, "action": "terms", "version": "new", "url_terms": "https://example.org/t2", "url_privacy": "https://example.org/p2"})).status_code == 303
+    async with sessions() as session:
+        assert await session.get(Task, number) is None
+        assert not await has_current_consent(session, 1001)
+
+
+def test_menu_actions_have_handler_prompt_and_export_button():
+    from bot.menu import ACTIONS, SECTIONS
+    assert all(len(value) == 3 for value in ACTIONS.values())
+    assert any("Скачать согласие" in row for row in SECTIONS["Профиль"][0])
+
+
+@pytest.mark.asyncio
+async def test_inline_recipient_and_link_enforce_shared_team(sessions, monkeypatch):
+    from aiogram import Bot
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from aiogram.types import InlineQuery, User as TelegramUser
+    from bot.handlers import teams
+    from core.services.teams import create_team, join_team
+
+    async with sessions.begin() as session:
+        session.add(TermsVersion(version="inline", url_terms="https://example.org/t", url_privacy="https://example.org/p", is_current=True))
+        await session.flush()
+        for number in (1001, 1002, 1003):
+            user = await upsert_user(session, telegram_id=number, first_name=f"user{number}", username=None)
+            user.terms_version = "inline"
+            user.terms_accepted_at = datetime.now(UTC)
+        team = await create_team(session, owner_id=1001, name="inline-team", password="password-test")
+        await join_team(session, user_id=1002, team_id=team.id, password="password-test")
+    transport = AsyncMock()
+    async with Bot("123456:test") as bot:
+        monkeypatch.setattr(bot.session, "make_request", transport)
+        monkeypatch.setattr(bot, "me", AsyncMock(return_value=TelegramUser(id=123456, is_bot=True, first_name="Test", username="test_bot")))
+        query = InlineQuery(id="query", from_user=TelegramUser(id=1001, is_bot=False, first_name="Test"), query="user1002", offset="").as_(bot)
+        await teams.select_inline_recipient(query, sessions)
+        results = transport.await_args.args[1].results
+        assert len(results) == 1
+        assert results[0].reply_markup.inline_keyboard[0][0].url.endswith(f"assign_{team.id}_1002")
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=123456, chat_id=1001, user_id=1001))
+    message = AsyncMock()
+    choose = AsyncMock()
+    monkeypatch.setattr(teams, "chosen_recipient", choose)
+    assert await teams.open_assignment_link(message, state, sessions, 1001, f"assign_{team.id}_1003")
+    choose.assert_not_awaited()
+    assert await teams.open_assignment_link(message, state, sessions, 1001, f"assign_{team.id}_1002")
+    choose.assert_awaited_once()

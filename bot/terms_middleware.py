@@ -18,7 +18,7 @@ class TermsMiddleware(BaseMiddleware):
             if event.data in {"delete_profile", "keep_profile"} or await AcceptTerms.filter()(event):
                 return await handler(event, data)
         else:
-            public_commands = ("start", "terms", "consent", "delete_me")
+            public_commands = ("start", "terms", "consent", "export_consent", "delete_me")
             menu_action = ACTIONS.get(event.text)
             if (menu_action and menu_action[0] in public_commands) or await Command(*public_commands)(event, data["bot"]):
                 return await handler(event, data)

@@ -6,13 +6,17 @@ from aiogram import F, Router
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.filters.callback_data import CallbackData
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from bot.menu import HOME, help_text, keyboard
 from core.services.terms import accept_current_terms, get_current_terms
 from core.services.users import delete_user, get_user, upsert_user
-
 
 router = Router()
 router.message.filter(F.chat.type == "private")
@@ -24,13 +28,16 @@ class AcceptTerms(CallbackData, prefix="accept_terms"):
 
 @router.message(CommandStart())
 async def start(
-    message: Message, session_factory: async_sessionmaker[AsyncSession], state: FSMContext,
+    message: Message,
+    session_factory: async_sessionmaker[AsyncSession],
+    state: FSMContext,
+    command: CommandObject | None = None,
 ) -> None:  #!!!!!!
     telegram_user = message.from_user
     if telegram_user is None:
         return
     await state.set_state(None)
-    await state.update_data(menu_section=HOME, menu_command=None, ai_input=None)
+    await state.update_data(menu_section=HOME, menu_command=None, ai_input=None, start_assignment=None)
 
     async with session_factory.begin() as session:
         user = await upsert_user(
@@ -41,12 +48,21 @@ async def start(
         )
         terms = await get_current_terms(session)
 
+    payload = command.args if command else ""
+    if payload and payload.startswith("assign_"):
+        await state.update_data(start_assignment=payload)
     greeting = f"Привет, {user.first_name}! Я TaskBot — твой помощник по задачам."
     if terms is None:
         await message.answer(f"{greeting}\n\nСоглашение пока не опубликовано.")
         return
 
     if user.terms_version == terms.version and user.terms_accepted_at is not None:
+        from bot.handlers.teams import open_assignment_link
+
+        if payload and await open_assignment_link(
+            message, state, session_factory, user.telegram_id, payload
+        ):
+            return
         await message.answer(
             f"{greeting}\n\nНапиши задачу одним сообщением. Обычный текст разбирает Google Gemini.",
             reply_markup=keyboard(),
@@ -60,7 +76,11 @@ async def start(
         reply_markup=InlineKeyboardMarkup(
             inline_keyboard=[
                 [InlineKeyboardButton(text="Соглашение", url=terms.url_terms)],
-                [InlineKeyboardButton(text="Политика обработки данных", url=terms.url_privacy)],
+                [
+                    InlineKeyboardButton(
+                        text="Политика обработки данных", url=terms.url_privacy
+                    )
+                ],
                 [
                     InlineKeyboardButton(
                         text="Принимаю",
@@ -168,11 +188,15 @@ async def set_report_time(
         await message.answer("Профиль не найден. Отправь /start.")
         return
 
-    await message.answer(f"Время отчёта сохранено: {report_time:%H:%M} ({user.timezone}).")
+    await message.answer(
+        f"Время отчёта сохранено: {report_time:%H:%M} ({user.timezone})."
+    )
 
 
 @router.message(Command("terms"))
-async def show_terms(message: Message, session_factory: async_sessionmaker[AsyncSession]) -> None:
+async def show_terms(
+    message: Message, session_factory: async_sessionmaker[AsyncSession]
+) -> None:
     async with session_factory() as session:
         terms = await get_current_terms(session)
     if terms is None:
@@ -186,7 +210,9 @@ async def show_terms(message: Message, session_factory: async_sessionmaker[Async
 
 
 @router.message(Command("consent"))
-async def show_consent(message: Message, session_factory: async_sessionmaker[AsyncSession]) -> None:
+async def show_consent(
+    message: Message, session_factory: async_sessionmaker[AsyncSession]
+) -> None:
     if message.from_user is None:
         return
     async with session_factory() as session:
@@ -204,15 +230,27 @@ async def show_consent(message: Message, session_factory: async_sessionmaker[Asy
 async def confirm_delete(message: Message) -> None:
     await message.answer(
         "Удалить профиль, согласие, задачи, созданные тобой команды и связанные поручения?",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="Удалить мои данные", callback_data="delete_profile"),
-            InlineKeyboardButton(text="Отмена", callback_data="keep_profile"),
-        ]]),
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="Удалить мои данные", callback_data="delete_profile"
+                    ),
+                    InlineKeyboardButton(text="Отмена", callback_data="keep_profile"),
+                ]
+            ]
+        ),
     )
 
 
-@router.callback_query(F.data.in_({"delete_profile", "keep_profile"}), F.message.chat.type == "private")
-async def handle_delete(callback: CallbackQuery, session_factory: async_sessionmaker[AsyncSession], state: FSMContext) -> None:
+@router.callback_query(
+    F.data.in_({"delete_profile", "keep_profile"}), F.message.chat.type == "private"
+)
+async def handle_delete(
+    callback: CallbackQuery,
+    session_factory: async_sessionmaker[AsyncSession],
+    state: FSMContext,
+) -> None:
     if callback.data == "delete_profile":
         async with session_factory.begin() as session:
             await delete_user(session, callback.from_user.id)
@@ -244,6 +282,46 @@ async def accept_terms(
         await state.update_data(menu_section=HOME, menu_command=None, ai_input=None)
         await callback.answer("Согласие сохранено.")
         if isinstance(callback.message, Message):
-            await callback.message.answer("Напиши задачу или выбери действие в меню.", reply_markup=keyboard())
+            from bot.handlers.teams import open_assignment_link
+
+            payload = (await state.get_data()).get("start_assignment")
+            if payload and await open_assignment_link(
+                callback.message, state, session_factory, callback.from_user.id, payload
+            ):
+                return
+            await callback.message.answer(
+                "Напиши задачу или выбери действие в меню.", reply_markup=keyboard()
+            )
     else:
-        await callback.answer("Отправь /start, чтобы открыть действующую версию.", show_alert=True)
+        await callback.answer(
+            "Отправь /start, чтобы открыть действующую версию.", show_alert=True
+        )
+
+
+@router.message(Command("export_consent"))
+async def export_consent(message: Message, session_factory):
+    import json
+    from aiogram.types import BufferedInputFile
+    from sqlalchemy import select
+    from core.models import TermsVersion
+
+    async with session_factory() as session:
+        user = await get_user(session, message.from_user.id)
+        if user is None or user.terms_accepted_at is None:
+            await message.answer("Согласие ещё не записано. Открой /start.")
+            return
+        terms = await session.scalar(
+            select(TermsVersion).where(TermsVersion.version == user.terms_version)
+        )
+        payload = {
+            "telegram_id": user.telegram_id,
+            "version": user.terms_version,
+            "accepted_at": user.terms_accepted_at.isoformat(),
+            "url_terms": terms.url_terms if terms else None,
+            "url_privacy": terms.url_privacy if terms else None,
+        }
+    document = BufferedInputFile(
+        json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"),
+        filename="consent.json",
+    )
+    await message.answer_document(document, caption="Сведения о твоём согласии.")
