@@ -6,4 +6,5 @@ COPY alembic.ini .
 COPY migrations migrations
 COPY core core
 COPY bot bot
+COPY app app
 CMD ["python", "-m", "bot.main"]

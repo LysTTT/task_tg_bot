@@ -972,6 +972,8 @@ async def test_admin_auth_csrf_audit_and_html_escaping(sessions):
         assert (await client.post("/admin/action",data={"csrf":token,"action":"setting","key":"report_template_morning","value":"{bad}"})).status_code==400
         assert (await client.post("/admin/action",data={"csrf":token,"action":"setting","key":"reminder_offsets","value":"60,0"})).status_code==303
         assert (await client.get("/admin?view=settings")).status_code==200
+        for view in ("users", "tasks", "teams", "assignments", "requests", "audit", "logs"):
+            assert (await client.get(f"/admin?view={view}")).status_code == 200
         assert (await client.get("/admin?view=logs&q=../../.env")).status_code==400
 
 
@@ -1103,3 +1105,35 @@ async def test_inline_recipient_and_link_enforce_shared_team(sessions, monkeypat
     choose.assert_not_awaited()
     assert await teams.open_assignment_link(message, state, sessions, 1001, f"assign_{team.id}_1002")
     choose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_runtime_deduplicates_concurrent_updates_and_retries_failures():
+    import asyncio
+    from types import SimpleNamespace
+    from redis.asyncio import Redis
+    from bot.runtime import DuplicateUpdateMiddleware
+    from core.config import BotSettings
+
+    config = BotSettings()
+    redis = Redis(host=config.redis_host, port=config.redis_port)
+    middleware = DuplicateUpdateMiddleware()
+    number = int(uuid4().hex[:12], 16)
+    event = SimpleNamespace(update_id=number)
+    data = {"redis": redis, "bot": SimpleNamespace(id=987654321)}
+    key = f"telegram_update:987654321:{number}"
+    handler = AsyncMock(return_value="saved")
+    try:
+        await asyncio.gather(*(middleware(handler, event, data) for _ in range(10)))
+        handler.assert_awaited_once()
+        await redis.delete(key)
+        handler.reset_mock()
+        handler.side_effect = [RuntimeError("temporary"), "saved"]
+        with pytest.raises(RuntimeError):
+            await middleware(handler, event, data)
+        assert not await redis.exists(key)
+        assert await middleware(handler, event, data) == "saved"
+        assert await redis.exists(key)
+    finally:
+        await redis.delete(key, key + ":lock")
+        await redis.aclose()

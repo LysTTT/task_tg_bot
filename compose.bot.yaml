@@ -54,5 +54,51 @@ services:
     command: ["python", "-m", "bot.scheduler"]
     restart: unless-stopped
 
+  web:
+    image: taskbot-local
+    build: .
+    profiles: ["web"]
+    env_file: .env
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      WEB_HOST: 0.0.0.0
+      WEB_PORT: "8080"
+      HF_HOME: /var/cache/taskbot/huggingface
+    ports:
+      - "127.0.0.1:${WEB_PORT:-8080}:8080"
+    volumes:
+      - whisper_cache:/var/cache/taskbot/huggingface
+      - ./logs:/app/logs
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: ["python", "-m", "app.web"]
+    restart: unless-stopped
+
+  backup:
+    image: postgres:18-alpine
+    profiles: ["backup"]
+    environment:
+      PGHOST: postgres
+      PGUSER: ${POSTGRES_USER}
+      PGDATABASE: ${POSTGRES_DB}
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-30}
+    volumes:
+      - ./backups:/backups
+      - ./deploy:/scripts:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    entrypoint: ["sh", "/scripts/backup-loop.sh"]
+    restart: unless-stopped
+
 volumes:
   whisper_cache:
