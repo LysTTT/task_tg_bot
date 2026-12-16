@@ -40,3 +40,13 @@ def test_monthly_draft_keeps_day_missing_in_first_month():
     result = next_occurrence(draft.due_at, Recurrence.MONTHLY, ZoneInfo("Europe/Moscow"),
         month_day=draft.recurrence_day, local_time=time(9), now=draft.due_at)
     assert result == datetime(2027, 3, 31, 9, tzinfo=ZoneInfo("Europe/Moscow"))
+
+
+def test_monthly_catch_up_preserves_full_local_time():
+    zone = ZoneInfo("Europe/Moscow")
+    clock = time(9, 0, 0, 123456)
+    result = next_occurrence(
+        datetime(2027, 1, 31, 9, tzinfo=zone), Recurrence.MONTHLY, zone,
+        month_day=31, local_time=clock, now=datetime(2027, 2, 28, 10, tzinfo=zone),
+    )
+    assert result == datetime(2027, 3, 31, 9, 0, 0, 123456, tzinfo=zone)
