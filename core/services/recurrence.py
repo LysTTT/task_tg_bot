@@ -14,16 +14,17 @@ def next_occurrence(
     if rule == Recurrence.MONTHLY:
         months = max(1, (today.year - base.year) * 12 + today.month - base.month)
         month_index = base.year * 12 + base.month - 1 + months
-        year, month = divmod(month_index, 12)
-        month += 1
-        day = min(month_day, monthrange(year, month)[1])
-        candidate = datetime.combine(base.date().replace(year=year, month=month, day=day), local_time, zone)
-        if candidate.astimezone(UTC) <= now:
-            month_index += 1
-            year, month = divmod(month_index, 12)
+
+        def monthly_date(index: int) -> datetime:
+            year, month = divmod(index, 12)
             month += 1
-            candidate = datetime(year, month, min(month_day, monthrange(year, month)[1]),
-                                 local_time.hour, local_time.minute, local_time.second, tzinfo=zone)
+            day = min(month_day, monthrange(year, month)[1])
+            target = base.date().replace(year=year, month=month, day=day)
+            return datetime.combine(target, local_time, zone)
+
+        candidate = monthly_date(month_index)
+        if candidate.astimezone(UTC) <= now:
+            candidate = monthly_date(month_index + 1)
     else:
         days = 7 if rule == Recurrence.WEEKLY else 1
         steps = max(1, (today.date() - base.date()).days // days)
