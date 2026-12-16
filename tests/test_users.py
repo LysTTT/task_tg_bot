@@ -18,6 +18,16 @@ from core.services.terms import accept_current_terms, has_current_consent
 from core.services.users import delete_user, upsert_user
 
 
+@pytest.fixture(autouse=True)
+def mock_task_label_provider(monkeypatch):
+    import json
+    from core.services import task_labels
+    async def labels(settings, payload):
+        entries=json.loads(payload["contents"][0]["parts"][0]["text"])
+        return json.dumps({"labels":[{"id":entry["id"],"short_title":" ".join(entry["title"].split()[:2])} for entry in entries]},ensure_ascii=False)
+    monkeypatch.setattr(task_labels,"generate_json",labels)
+
+
 @pytest_asyncio.fixture
 async def sessions() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
     engine = create_db_engine(Settings())
@@ -232,14 +242,14 @@ async def test_plain_text_uses_gemini_before_creating_task(sessions, monkeypatch
     try:
         async with Bot("123456:test") as bot:
             monkeypatch.setattr(bot.session, "make_request", send)
-            for index, text in enumerate(("/start", "Помощь", "Настройки", "Утренний отчёт", "09:15"), 10):
+            for index, text in enumerate(("/start", "Помощь", "Настройки", "Утренний отчёт", "09:15", "Главное меню"), 10):
                 await dispatcher.feed_update(bot, Update(
                     update_id=index,
                     message={**message, "message_id": index, "from": sender, "text": text},
                 ))
                 response = send.await_args.args[1]
                 if text == "/start":
-                    assert response.reply_markup.keyboard[0][0].text == "Новая задача"
+                    assert response.reply_markup.keyboard[0][0].text == "Задачи"
                 elif text == "Помощь":
                     assert "«Изменить срок»" in response.text
                 elif text == "09:15":
@@ -273,7 +283,7 @@ async def test_plain_text_uses_gemini_before_creating_task(sessions, monkeypatch
             ))
             listing = send.await_args.args[1]
             open_button = listing.reply_markup.inline_keyboard[0][0]
-            assert open_button.text.startswith("Открыть №")
+            assert open_button.text == "Купить хлеб"
             await dispatcher.feed_update(bot, Update(
                 update_id=21,
                 callback_query={
@@ -286,7 +296,7 @@ async def test_plain_text_uses_gemini_before_creating_task(sessions, monkeypatch
             assert parse.await_count == 2
             for index, rule in enumerate(("choose", "daily", "off"), 40):
                 callback_data = tasks.RecurrenceAction(
-                    task_id=int(open_button.text.split("№")[1]), rule=rule,
+                    task_id=tasks.TaskNavigation.unpack(open_button.callback_data).number, rule=rule,
                 ).pack()
                 await dispatcher.feed_update(bot, Update(
                     update_id=index,
@@ -309,7 +319,7 @@ async def test_plain_text_uses_gemini_before_creating_task(sessions, monkeypatch
                 callback_query={
                     "id": "comment-add", "from": sender, "chat_instance": "test",
                     "message": {**message, "message_id": 20, "text": listing.text},
-                    "data": tasks.CommentAction(task_id=int(open_button.text.split("№")[1]), action="add").pack(),
+                    "data": tasks.CommentAction(task_id=tasks.TaskNavigation.unpack(open_button.callback_data).number, action="add").pack(),
                 },
             ))
             await dispatcher.feed_update(bot, Update(
@@ -323,7 +333,7 @@ async def test_plain_text_uses_gemini_before_creating_task(sessions, monkeypatch
                 callback_query={
                     "id": "comment-view", "from": sender, "chat_instance": "test",
                     "message": {**message, "message_id": 20, "text": listing.text},
-                    "data": tasks.CommentAction(task_id=int(open_button.text.split("№")[1]), action="view").pack(),
+                    "data": tasks.CommentAction(task_id=tasks.TaskNavigation.unpack(open_button.callback_data).number, action="view").pack(),
                 },
             ))
             assert "Купить в соседнем магазине" in send.await_args.args[1].text
@@ -1189,12 +1199,17 @@ async def test_reply_task_picker_deletes_press_and_routes_to_owned_task(sessions
             picker = next(call for call in calls if isinstance(call,SendMessage))
             assert isinstance(picker.reply_markup, ReplyKeyboardMarkup)
             labels = [button.text for row in picker.reply_markup.keyboard for button in row]
-            assert "1. Купить хлеб" in labels and not any("Чужая" in item or "Закрытая" in item for item in labels)
-            await press("1. Купить хлеб",2)
+            assert "Купить хлеб" in labels and not any("Чужая" in item or "Закрытая" in item for item in labels)
+            await press("Купить хлеб",2)
             assert any(isinstance(call,SendMessage) and "Купить хлеб на ужин" in call.text for call in calls)
-            await press("Выполнена",3)
-            assert sum(isinstance(call,DeleteMessage) for call in calls)==3
-            assert not any(isinstance(call,AnswerCallbackQuery) for call in calls)
+            from bot.inline_markup import TaskInlineKeyboardMarkup
+            card_method = next(call for call in reversed(calls) if isinstance(call,SendMessage) and "Купить хлеб на ужин" in call.text)
+            assert isinstance(card_method.reply_markup,TaskInlineKeyboardMarkup)
+            assert "keep_inline" not in card_method.reply_markup.model_dump()
+            complete = next(button for row in card_method.reply_markup.inline_keyboard for button in row if button.text == "Выполнена")
+            await dispatcher.feed_update(bot, Update(update_id=3,callback_query={"id":"inline-complete","from":{"id":1001,"is_bot":False,"first_name":"Owner"},"chat_instance":"test","data":complete.callback_data,"message":{"message_id":200,"date":1794981600,"chat":{"id":1001,"type":"private"},"text":card_method.text}}))
+            assert sum(isinstance(call,DeleteMessage) for call in calls)==2
+            assert any(isinstance(call,AnswerCallbackQuery) and call.callback_query_id=="inline-complete" for call in calls)
             assert not any(isinstance(call,SendMessage) and call.text=="Статус сохранён." for call in calls)
     finally:
         dispatcher.sub_routers.clear()

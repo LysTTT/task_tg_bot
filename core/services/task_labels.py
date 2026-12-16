@@ -97,3 +97,7 @@ async def ensure_labels(settings, sessions, user_id, tasks):
             request_text=source,
             result_text=raw,
         )
+
+
+def button_title(task):
+    return " ".join((task.short_title or task.title).split()[:2])[:80] or "Задача"

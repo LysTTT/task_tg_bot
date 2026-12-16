@@ -10,7 +10,8 @@ from aiogram.exceptions import (
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from sqlalchemy import select
 
-from core.models import Notification
+from core.models import Notification, Assignment
+from bot.assignment_views import assignment_keyboard
 from core.services.terms import has_current_consent
 
 logger = logging.getLogger(__name__)
@@ -46,20 +47,29 @@ async def send_notifications(bot, sessions) -> None:
             if not await has_current_consent(session, item.user_id):
                 item.next_attempt_at = now + timedelta(hours=24)
                 continue
+            assignment = (
+                await session.get(Assignment, item.assignment_id)
+                if item.kind == "assignment"
+                else None
+            )
             item.attempts += 1
             try:
                 await bot.send_message(
                     item.user_id,
                     item.body,
-                    reply_markup=InlineKeyboardMarkup(
-                        inline_keyboard=[
-                            [
-                                InlineKeyboardButton(
-                                    text="Открыть поручение",
-                                    callback_data=f"assignment:{item.assignment_id}:open:1",
-                                )
+                    reply_markup=(
+                        assignment_keyboard(assignment, item.user_id)
+                        if assignment is not None
+                        else InlineKeyboardMarkup(
+                            inline_keyboard=[
+                                [
+                                    InlineKeyboardButton(
+                                        text="Открыть поручение",
+                                        callback_data=f"assignment:{item.assignment_id}:open:1",
+                                    )
+                                ]
                             ]
-                        ]
+                        )
                     ),
                 )
             except (TelegramAPIError, ClientError, TimeoutError) as error:

@@ -35,6 +35,7 @@ from core.models import (
     TeamMember,
     User,
 )
+from core.services import admin_edit
 from core.services.admin import publish_terms, save_setting, settings_values
 from core.services.tasks import change_status
 from core.services.users import delete_user
@@ -353,6 +354,21 @@ def create_app(settings=None, sessions=None):
                     else:
                         user.is_blocked = data.get("value") == "true"
                         details = f"blocked={user.is_blocked}"
+                elif operation in (
+                    "user_edit",
+                    "team_edit",
+                    "member_edit",
+                    "member_delete",
+                    "assignment_edit",
+                ):
+                    handler = {
+                        "user_edit": admin_edit.edit_user,
+                        "team_edit": admin_edit.edit_team,
+                        "member_edit": admin_edit.edit_member,
+                        "member_delete": admin_edit.remove_member,
+                        "assignment_edit": admin_edit.edit_assignment,
+                    }[operation]
+                    details = await handler(session, target, data)
                 elif operation == "task_status":
                     number = int(target)
                     if not 0 < number < 2**63:
@@ -380,32 +396,7 @@ def create_app(settings=None, sessions=None):
                         )
                         await session.delete(task)
                     else:
-                        title = str(data.get("title", "")).strip()
-                        if not 1 <= len(title) <= 500:
-                            raise ValueError("Название — от 1 до 500 символов.")
-                        raw_due = str(data.get("due_at", ""))
-                        due = datetime.fromisoformat(raw_due) if raw_due else None
-                        if due is not None:
-                            due = (
-                                due.replace(tzinfo=UTC)
-                                if due.tzinfo is None
-                                else due.astimezone(UTC)
-                            )
-                        if due is None:
-                            task.recurrence = None
-                            task.recurrence_day = None
-                            task.recurrence_time = None
-                        task.title = title
-                        task.due_at = due
-                        if task.status == TaskStatus.OVERDUE and (
-                            due is None or due > datetime.now(UTC)
-                        ):
-                            await change_status(
-                                session,
-                                user_id=task.user_id,
-                                task_id=task.id,
-                                status=TaskStatus.NEW,
-                            )
+                        await admin_edit.edit_task(session, task, data)
                 elif operation == "member_position":
                     member = await session.get(
                         TeamMember,

@@ -14,6 +14,8 @@ from aiogram.types import (
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from bot.inline_markup import TaskInlineKeyboardMarkup
+from core.services.task_labels import button_title, ensure_labels
 from core.models import Recurrence, Task, TaskComment, TaskStatus
 from core.services.tasks import (
     change_status,
@@ -144,7 +146,7 @@ def keyboard(task: Task) -> InlineKeyboardMarkup:
             ),
         ]
     )
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    return TaskInlineKeyboardMarkup(inline_keyboard=rows)
 
 
 @router.callback_query(RecurrenceAction.filter())
@@ -211,7 +213,7 @@ async def configure_recurrence(
             ]
         )
         await callback.message.edit_reply_markup(
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
+            reply_markup=TaskInlineKeyboardMarkup(inline_keyboard=rows)
         )
     else:
         await callback.message.edit_text(
@@ -365,6 +367,7 @@ async def list_tasks(
     session_factory: async_sessionmaker[AsyncSession],
     *,
     user_id: int | None = None,
+    settings=None,
 ):
     mode = command.command
     args = (command.args or "").strip()
@@ -405,6 +408,7 @@ async def list_tasks(
     if not tasks:
         await message.answer("Задач не найдено.")
         return
+    await ensure_labels(settings, session_factory, owner_id, list(tasks[:PAGE_SIZE]))
     lines = [
         f"№{task.id} — {' '.join(task.title.split())[:160]} ({STATUSES[task.status]})"
         for task in tasks[:PAGE_SIZE]
@@ -412,7 +416,7 @@ async def list_tasks(
     rows = [
         [
             InlineKeyboardButton(
-                text=f"Открыть №{task.id}",
+                text=button_title(task),
                 callback_data=TaskNavigation(action="task", number=task.id).pack(),
             )
         ]
@@ -441,6 +445,7 @@ async def navigate_tasks(
     callback: CallbackQuery,
     callback_data: TaskNavigation,
     session_factory: async_sessionmaker[AsyncSession],
+    settings=None,
 ):
     action = callback_data.action
     if not isinstance(callback.message, Message) or action not in ("task", *LISTS):
@@ -453,6 +458,7 @@ async def navigate_tasks(
         CommandObject(command=action, args=str(callback_data.number)),
         session_factory,
         user_id=callback.from_user.id,
+        **({"settings": settings} if action != "task" else {}),
     )
 
 
@@ -495,7 +501,7 @@ async def update_task(
             markup.inline_keyboard.append(
                 [
                     InlineKeyboardButton(
-                        text=f"Следующий повтор №{following.id}",
+                        text=button_title(following),
                         callback_data=TaskNavigation(
                             action="task", number=following.id
                         ).pack(),
@@ -600,7 +606,7 @@ async def task_comments(
         ]
     )
     await callback.message.answer(
-        "\n\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
+        "\n\n".join(lines), reply_markup=TaskInlineKeyboardMarkup(inline_keyboard=rows)
     )
 
 

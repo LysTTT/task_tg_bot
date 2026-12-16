@@ -14,7 +14,7 @@ from aiohttp import ClientError
 from sqlalchemy import select
 from core.models import Task, TaskStatus
 from core.services.tasks import get_task, set_recurrence
-from core.services.task_labels import ensure_labels
+from core.services.task_labels import ensure_labels, button_title
 from core.services.gemini import parse_task
 from core.services.llm_requests import record_parse_result
 from bot.handlers.tasks import ACTIVE, show_task
@@ -48,11 +48,11 @@ async def open_task_picker(message, sessions, user_id, purpose, page=1, settings
     rows = [
         [
             InlineKeyboardButton(
-                text=f"{(page-1)*8+index}. {task.short_title or ' '.join(task.title.split()[:2])}",
+                text=button_title(task),
                 callback_data=TaskChoice(purpose=purpose, task_id=task.id).pack(),
             )
         ]
-        for index, task in enumerate(items[:8], 1)
+        for task in items[:8]
     ]
     for label, number, enabled in (
         ("Назад", page - 1, page > 1),

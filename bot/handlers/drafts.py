@@ -18,8 +18,9 @@ from aiogram.types import (
 )
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from bot.inline_markup import TaskInlineKeyboardMarkup
+from bot.menu import HOME, keyboard as menu_keyboard
 from bot.handlers.tasks import RECURRENCES, card, keyboard
-from bot.menu import keyboard as menu_keyboard
 from core.config import BotSettings
 from core.models import Recurrence
 from core.services.gemini import TaskDraft, parse_task
@@ -47,7 +48,7 @@ def buttons(action: str, nonce: str, label: str) -> InlineKeyboardMarkup:
         rows.append(
             [InlineKeyboardButton(text="Изменить", callback_data=f"edit_ai:{nonce}")]
         )
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    return TaskInlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def pending(callback: CallbackQuery, state: FSMContext) -> dict | None:
@@ -175,6 +176,17 @@ async def draft_text(
     session_factory: async_sessionmaker[AsyncSession],
     command: CommandObject | None = None,
 ) -> None:
+    context = await state.get_data()
+    if (
+        command is None
+        and context.get("menu_section", HOME) != HOME
+        and not context.get("ai_input")
+    ):
+        await message.answer(
+            "Чтобы добавить личную задачу, перейди в главное меню и напиши её текстом.",
+            reply_markup=menu_keyboard(context.get("menu_section", HOME)),
+        )
+        return
     text = (command.args or "") if command is not None else message.text
     text = (text or "").strip()
     if not settings.gemini_api_key.get_secret_value():

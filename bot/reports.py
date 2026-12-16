@@ -12,6 +12,7 @@ from sqlalchemy.dialects.postgresql import insert
 from bot.handlers.tasks import ACTIVE, card, keyboard, TaskNavigation
 from bot.messages import telegram_text
 from bot.report_schedule import report_date
+from core.services.task_labels import button_title
 from core.services.admin import settings_values
 from core.services.teams import CLOSED
 from bot.notifications import send_notifications
@@ -50,6 +51,7 @@ async def tick(bot: Bot, sessions) -> None:
     now = datetime.now(UTC)
     async with sessions.begin() as session:
         from core.services.llm_requests import purge_old_requests
+
         await purge_old_requests(session)
         config = await settings_values(session)
         grace = timedelta(minutes=config["delivery_grace_minutes"])
@@ -219,7 +221,7 @@ async def tick(bot: Bot, sessions) -> None:
             rows = [
                 [
                     InlineKeyboardButton(
-                        text=f"Открыть №{task.id}",
+                        text=button_title(task),
                         callback_data=TaskNavigation(
                             action="task", number=task.id
                         ).pack(),

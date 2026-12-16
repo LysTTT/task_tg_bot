@@ -20,6 +20,7 @@ from aiogram.types import (
     ReplyKeyboardMarkup,
 )
 
+from bot.inline_markup import TaskInlineKeyboardMarkup
 from bot.menu import ACTIONS, CANCEL, HELP, HOME, SECTIONS, TEAM_BUTTONS
 
 logger = logging.getLogger(__name__)
@@ -50,6 +51,8 @@ class ReplyRequestMiddleware(BaseRequestMiddleware):
         key = registry_key(bot.id, chat_id)
         entries = None
         text = getattr(method, "text", None)
+        if isinstance(markup, TaskInlineKeyboardMarkup):
+            return await make_request(bot, method)
         if isinstance(markup, InlineKeyboardMarkup):
             entries = {}
             rows = []

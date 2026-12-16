@@ -2,7 +2,7 @@ from html import escape
 from datetime import UTC
 from urllib.parse import urlencode
 
-from core.models import TaskStatus
+from core.models import TaskStatus, Recurrence, AssignmentStatus
 from core.services.teams import LABELS
 
 TITLES = {
@@ -42,6 +42,26 @@ def table(headers, rows):
     if not body:
         body = f'<tr><td colspan="{len(headers)}">Записей пока нет.</td></tr>'
     return f'<div class="table"><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>'
+
+
+def input_field(label, name, value="", *, kind="text", extra=""):
+    return f'<label>{h(label)}<input type="{kind}" name="{h(name)}" value="{h(value if value is not None else "")}" {extra}></label>'
+
+
+def select_field(label, name, values, current):
+    options = "".join(
+        f'<option value="{h(key)}" {"selected" if str(key)==str(current or "") else ""}>{h(text)}</option>'
+        for key, text in values
+    )
+    return f'<label>{h(label)}<select name="{h(name)}">{options}</select></label>'
+
+
+def checked_field(label, name, value):
+    return f'<label><input type="checkbox" name="{h(name)}" value="yes" {"checked" if value else ""}> {h(label)}</label>'
+
+
+def utc_input(value):
+    return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M") if value else ""
 
 
 def render(
@@ -85,6 +105,37 @@ def render(
                 '<label><input type="checkbox" name="confirm" value="yes" required> Удалить все данные</label>',
                 "Удалить",
             )
+            fields = input_field(
+                "Часовой пояс", "timezone", user.timezone, extra="required"
+            )
+            fields += input_field(
+                "Утренний отчёт",
+                "morning_report_time",
+                (
+                    user.morning_report_time.strftime("%H:%M")
+                    if user.morning_report_time
+                    else ""
+                ),
+                kind="time",
+            )
+            fields += input_field(
+                "Вечерний отчёт",
+                "evening_report_time",
+                (
+                    user.evening_report_time.strftime("%H:%M")
+                    if user.evening_report_time
+                    else ""
+                ),
+                kind="time",
+            )
+            fields += checked_field(
+                "Пользователь заблокирован", "is_blocked", user.is_blocked
+            )
+            edit = (
+                "<details><summary>Изменить настройки</summary>"
+                + form(token, "user_edit", user.telegram_id, fields, "Сохранить")
+                + "</details>"
+            )
             rows.append(
                 (
                     h(user.telegram_id),
@@ -92,7 +143,7 @@ def render(
                     h(user.username),
                     h(user.timezone),
                     h(user.terms_version),
-                    toggle + remove,
+                    edit + toggle + remove,
                 )
             )
         content = table(
@@ -118,6 +169,49 @@ def render(
                 else ""
             )
             fields = f'<label>Название<input name="title" value="{h(task.title)}" maxlength="500" required></label><label>Срок UTC<input type="datetime-local" name="due_at" value="{due}"></label>'
+            fields += input_field(
+                "Короткое название, до двух слов",
+                "short_title",
+                task.short_title,
+                extra='maxlength="80"',
+            )
+            fields += input_field(
+                "Telegram ID владельца",
+                "user_id",
+                task.user_id,
+                kind="number",
+                extra='required min="1"',
+            )
+            fields += select_field(
+                "Статус",
+                "status",
+                [(status.value, STATUS_LABELS[status.value]) for status in TaskStatus],
+                task.status,
+            )
+            fields += select_field(
+                "Повторение",
+                "recurrence",
+                [
+                    ("", "Без повторения"),
+                    ("daily", "Каждый день"),
+                    ("weekly", "Каждую неделю"),
+                    ("monthly", "Каждый месяц"),
+                ],
+                task.recurrence,
+            )
+            fields += input_field(
+                "Число месяца",
+                "recurrence_day",
+                task.recurrence_day,
+                kind="number",
+                extra='min="1" max="31"',
+            )
+            fields += input_field(
+                "Время повтора в поясе владельца",
+                "recurrence_time",
+                task.recurrence_time.strftime("%H:%M") if task.recurrence_time else "",
+                kind="time",
+            )
             edit = (
                 "<details><summary>Изменить задачу</summary>"
                 + form(token, "task_edit", task.id, fields, "Сохранить")
@@ -143,7 +237,47 @@ def render(
     elif view == "teams":
         for team in records:
             control = f'<a href="/admin?view=members&amp;team_id={team.id}">Открыть участников</a>'
-            rows.append((h(team.id), h(team.name), h(team.owner_id), control))
+            fields = input_field(
+                "Название", "name", team.name, extra='required maxlength="100"'
+            )
+            fields += input_field(
+                "ID нового владельца из участников",
+                "owner_id",
+                team.owner_id,
+                kind="number",
+                extra='required min="1"',
+            )
+            fields += input_field(
+                "Новый пароль, пустое поле сохраняет текущий",
+                "password",
+                kind="password",
+                extra='autocomplete="new-password" minlength="8" maxlength="128"',
+            )
+            fields += checked_field(
+                "Фамилия обязательна", "require_last_name", team.require_last_name
+            )
+            edit = (
+                "<details><summary>Изменить команду</summary>"
+                + form(token, "team_edit", team.id, fields, "Сохранить")
+                + "</details>"
+                if team.id
+                else ""
+            )
+            remove = (
+                form(
+                    token,
+                    "delete_team",
+                    team.id,
+                    '<label><input type="checkbox" name="confirm" value="yes" required> Удалить команду вместе с поручениями</label>',
+                    "Удалить команду",
+                )
+                if team.id
+                else ""
+            )
+            rows.append(
+                (h(team.id), h(team.name) + edit + remove, h(team.owner_id), control)
+            )
+
         content = table(("Номер", "Название", "Владелец", "Участники"), rows)
     elif view == "members":
         for member, user in records:
@@ -151,19 +285,40 @@ def render(
                 " ".join(filter(None, (member.first_name, member.last_name)))
                 or "Имя не заполнено"
             )
-            fields = f'<input type="hidden" name="team_id" value="{team_id}"><label>Должность<input name="position" maxlength="100" value="{h(member.position or "")}"></label>'
-            rows.append(
-                (
-                    h(name),
-                    h(member.position),
-                    h(member.role),
-                    form(
-                        token, "member_position", user.telegram_id, fields, "Сохранить"
-                    ),
-                )
+            fields = f'<input type="hidden" name="team_id" value="{team_id}">'
+            fields += input_field(
+                "Имя в команде",
+                "first_name",
+                member.first_name,
+                extra='required maxlength="80"',
             )
+            fields += input_field(
+                "Фамилия", "last_name", member.last_name, extra='maxlength="100"'
+            )
+            fields += input_field(
+                "Должность", "position", member.position, extra='maxlength="100"'
+            )
+            fields += select_field(
+                "Роль",
+                "role",
+                [("member", "Участник"), ("admin", "Администратор")],
+                member.role,
+            )
+            edit = (
+                "<details><summary>Изменить участника</summary>"
+                + form(token, "member_edit", user.telegram_id, fields, "Сохранить")
+                + "</details>"
+            )
+            remove = form(
+                token,
+                "member_delete",
+                user.telegram_id,
+                f'<input type="hidden" name="team_id" value="{team_id}"><label><input type="checkbox" name="confirm" value="yes" required> Удалить из команды</label>',
+                "Удалить участника",
+            )
+            rows.append((h(name), h(member.position), h(member.role), edit + remove))
         content = '<p><a href="/admin?view=teams">К командам</a></p>' + table(
-            ("Имя и фамилия", "Должность", "Роль", "Изменить должность"), rows
+            ("Имя и фамилия", "Должность", "Роль", "Управление участником"), rows
         )
     elif view == "assignments":
         for item in records:
@@ -171,6 +326,51 @@ def render(
                 form(token, "cancel_assignment", item.id, "", "Отменить")
                 if item.status.value not in ("completed", "cancelled", "declined")
                 else ""
+            )
+            fields = input_field(
+                "Название", "title", item.title, extra='required maxlength="500"'
+            )
+            fields += input_field(
+                "Срок UTC", "due_at", utc_input(item.due_at), kind="datetime-local"
+            )
+            fields += input_field(
+                "ID команды",
+                "team_id",
+                item.team_id,
+                kind="number",
+                extra='required min="0"',
+            )
+            fields += input_field(
+                "Telegram ID заказчика",
+                "issuer_id",
+                item.issuer_id,
+                kind="number",
+                extra='required min="1"',
+            )
+            fields += input_field(
+                "Telegram ID исполнителя",
+                "assignee_id",
+                item.assignee_id,
+                kind="number",
+                extra='required min="1"',
+            )
+            fields += input_field(
+                "ID связанной личной задачи",
+                "task_id",
+                item.task_id,
+                kind="number",
+                extra='min="1"',
+            )
+            fields += select_field(
+                "Этап",
+                "status",
+                [(status.value, LABELS[status]) for status in AssignmentStatus],
+                item.status,
+            )
+            control += (
+                "<details><summary>Изменить поручение</summary>"
+                + form(token, "assignment_edit", item.id, fields, "Сохранить")
+                + "</details>"
             )
             rows.append(
                 (

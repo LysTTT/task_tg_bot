@@ -312,6 +312,7 @@ class Notification(Base):
         ForeignKey("task_assignments.id", ondelete="CASCADE")
     )
     body: Mapped[str] = mapped_column(Text)
+    kind: Mapped[str] = mapped_column(Text, server_default="general")
     attempts: Mapped[int] = mapped_column(Integer, server_default="0")
     next_attempt_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), index=True

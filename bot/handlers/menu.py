@@ -50,9 +50,7 @@ async def open_menu(
         )
     else:
         command, _, prompt = ACTIONS[label]
-        if command == "ai":
-            await message.answer(prompt, reply_markup=keyboard(section))
-        elif command in ("task", "deadline"):
+        if command in ("task", "deadline"):
             from bot.handlers.task_picker import open_task_picker
 
             await open_task_picker(
@@ -72,7 +70,10 @@ async def open_menu(
             await PROFILE_COMMANDS[command](message, session_factory)
         else:
             await TASK_COMMANDS[command](
-                message, CommandObject(command=command), session_factory
+                message,
+                CommandObject(command=command),
+                session_factory,
+                **({"settings": settings} if command in tasks.LISTS else {})
             )
 
 

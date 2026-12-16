@@ -1,6 +1,7 @@
 import asyncio
 from datetime import UTC, datetime
 from secrets import randbelow
+from zoneinfo import ZoneInfo
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError
@@ -220,6 +221,27 @@ async def get_assignment(
     return item
 
 
+async def assignment_text(session, item, viewer_id):
+    user = await session.get(User, viewer_id)
+    team = await session.get(Team, item.team_id)
+    issuer = await participant_label(session, item.team_id, item.issuer_id)
+    assignee = await participant_label(session, item.team_id, item.assignee_id)
+    zone = ZoneInfo(user.timezone if user else "Europe/Moscow")
+    deadline = (
+        item.due_at.astimezone(zone).strftime("%d.%m.%Y %H:%M")
+        if item.due_at
+        else "без срока"
+    )
+    return (
+        f"Поручение №{item.id} · {team.name if team else 'Команда'}\n{item.title}"
+        f"\nЗаказчик: {issuer}\nИсполнитель: {assignee}\n{LABELS[item.status]}\nСрок: {deadline}"
+    )
+
+
+def discussion_text(item, sender_name, body):
+    return f"{item.title}\nПоручение №{item.id}\n{sender_name}\n-------\n{body}"
+
+
 async def create_assignment(
     session: AsyncSession,
     *,
@@ -280,12 +302,13 @@ async def create_assignment(
             assignment_id=item.id, actor_id=issuer_id, status=item.status.value
         )
     )
-    issuer_name = await participant_label(session, team_id, issuer_id)
+    card = await assignment_text(session, item, assignee_id)
     session.add(
         Notification(
             user_id=assignee_id,
             assignment_id=item.id,
-            body=f"Новое поручение №{item.id}\nЗаказчик: {issuer_name}\n{item.title}",
+            body=card,
+            kind="assignment",
         )
     )
     return item
@@ -331,7 +354,7 @@ async def assignment_message(
         Notification(
             user_id=other,
             assignment_id=item.id,
-            body=f"Сообщение по поручению №{item.id}\n{author_name}\n{body}",
+            body=discussion_text(item, author_name, body),
         )
     )
     return row

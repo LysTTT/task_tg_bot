@@ -17,6 +17,7 @@ from sqlalchemy import or_, select
 
 from bot.menu import TEAM_BUTTONS, keyboard
 from bot.notifications import send_notifications
+from bot.assignment_views import assignment_keyboard
 from core.config import BotSettings
 from core.services.gemini import parse_task
 from core.services.llm_requests import record_parse_result
@@ -47,6 +48,8 @@ from core.services.teams import (
     identity,
     member_label,
     participant_label,
+    assignment_text,
+    discussion_text,
     verify_team_password,
 )
 
@@ -355,7 +358,22 @@ async def team_action(
                     ),
                     action=data.action,
                 )
-                await callback.message.answer("Изменения сохранены.")
+                if data.action in ("admin", "member"):
+                    target = await membership(session, data.user_id, team.id)
+                    await member_card(callback.message, team, member, target)
+                else:
+                    await callback.message.answer(
+                        (
+                            "Участник удалён из команды."
+                            if data.action == "remove"
+                            else "Ты вышел из команды."
+                        ),
+                        reply_markup=(
+                            markup([[team_button("Участники", team.id, "members", 1)]])
+                            if data.action == "remove"
+                            else keyboard("Команды")
+                        ),
+                    )
                 return
             if data.action == "surname":
                 if member.role != "admin":
@@ -385,6 +403,21 @@ async def team_action(
                         ]
                     ),
                 )
+                return
+            if data.action in ("member_show", "member_edit"):
+                if member.role != "admin":
+                    raise ValueError("Управление участниками доступно администратору.")
+                target = await membership(session, data.user_id, team.id)
+                if data.action == "member_edit":
+                    await state.update_data(
+                        profile_mode="admin",
+                        profile_team=team.id,
+                        profile_user=target.user_id,
+                        profile_required_surname=team.require_last_name,
+                    )
+                    await profile_prompt(callback.message, state, "first")
+                else:
+                    await member_card(callback.message, team, member, target)
                 return
             if data.action == "position":
                 if member.role != "admin":
@@ -422,41 +455,10 @@ async def team_action(
                         rows.append(
                             [
                                 team_button(
-                                    f"Должность: {label}"[:100],
-                                    team.id,
-                                    "position",
-                                    target.user_id,
+                                    label[:100], team.id, "member_show", target.user_id
                                 )
                             ]
                         )
-                        if target.user_id != team.owner_id:
-                            rows.append(
-                                [
-                                    team_button(
-                                        f"Удалить: {label}"[:100],
-                                        team.id,
-                                        "remove",
-                                        target.user_id,
-                                    )
-                                ]
-                            )
-                            if team.owner_id == callback.from_user.id:
-                                rows.append(
-                                    [
-                                        team_button(
-                                            f"{'Снять администратора' if target.role == 'admin' else 'Назначить администратором'}: {label}"[
-                                                :100
-                                            ],
-                                            team.id,
-                                            (
-                                                "member"
-                                                if target.role == "admin"
-                                                else "admin"
-                                            ),
-                                            target.user_id,
-                                        )
-                                    ]
-                                )
                 page = data.user_id or 1
                 if len(users) > 10:
                     rows.append([team_button("Дальше", team.id, "members", page + 1)])
@@ -713,10 +715,9 @@ async def team_value(
                     session, data["position_user"], data["position_team"]
                 )
                 target.position = position
+                team = await session.get(Team, data["position_team"])
             await state.set_state(None)
-            await message.answer(
-                "Должность сохранена.", reply_markup=keyboard("Команды")
-            )
+            await member_card(message, team, actor, target)
         elif step == "rotate":
             if not 8 <= len(text) <= 128:
                 raise ValueError("Пароль — от 8 до 128 символов.")
@@ -826,62 +827,18 @@ async def assignment_card(message, sessions, user_id, item_id):
             session.add(
                 AssignmentEvent(assignment_id=item.id, actor_id=user_id, status="read")
             )
-            session.add(
-                Notification(
-                    user_id=item.issuer_id,
-                    assignment_id=item.id,
-                    body=f"Поручение №{item.id} открыто исполнителем.",
-                )
-            )
-        user = await session.get(User, user_id)
-        issuer_name = await participant_label(session, item.team_id, item.issuer_id)
-        assignee_name = await participant_label(session, item.team_id, item.assignee_id)
+        card_text = await assignment_text(session, item, user_id)
         latest = await session.scalar(
             select(AssignmentMessage)
             .where(AssignmentMessage.assignment_id == item.id)
             .order_by(AssignmentMessage.id.desc())
             .limit(1)
         )
-    due = (
-        item.due_at.astimezone(ZoneInfo(user.timezone)).strftime("%d.%m.%Y %H:%M")
-        if item.due_at
-        else "без срока"
-    )
-    rows = []
-    if user_id == item.assignee_id:
-        if item.status in (AssignmentStatus.SENT, AssignmentStatus.READ):
-            rows.append(
-                [
-                    assignment_button("Принять", item.id, "accepted"),
-                    assignment_button("Отклонить", item.id, "declined"),
-                ]
-            )
-        if item.status in (AssignmentStatus.ACCEPTED, AssignmentStatus.REVISION):
-            rows.append([assignment_button("В работу", item.id, "in_progress")])
-        if item.status in (
-            AssignmentStatus.ACCEPTED,
-            AssignmentStatus.IN_PROGRESS,
-            AssignmentStatus.REVISION,
-        ):
-            rows.append([assignment_button("Сдать результат", item.id, "submitted")])
-    if user_id == item.issuer_id:
-        if item.status == AssignmentStatus.SUBMITTED:
-            rows.append(
-                [
-                    assignment_button("Принять работу", item.id, "completed"),
-                    assignment_button("На доработку", item.id, "revision"),
-                ]
-            )
-        if item.status not in CLOSED:
-            rows.append([assignment_button("Отменить поручение", item.id, "cancelled")])
-    if user_id in (item.issuer_id, item.assignee_id):
-        rows.append([assignment_button("Написать сообщение", item.id, "message")])
-    rows.append([assignment_button("История обсуждения", item.id, "history")])
     await send_notifications(message.bot, sessions)
     extra = f"\nПоследнее сообщение: {latest.body[:500]}" if latest else ""
     await message.answer(
-        f"Поручение №{item.id} · команда {item.team_id}\n{item.title}\nЗаказчик: {issuer_name}\nИсполнитель: {assignee_name}\n{LABELS[item.status]}\nСрок: {due}{extra}",
-        reply_markup=markup(rows),
+        card_text + extra,
+        reply_markup=assignment_keyboard(item, user_id),
     )
 
 
@@ -960,7 +917,7 @@ async def assignment_action(
                 )
             await callback.message.answer(
                 (
-                    f"Сообщение от {author_name}\n{notes[0].body}"
+                    discussion_text(item, author_name, notes[0].body)
                     if notes
                     else "Обсуждение пусто."
                 ),
@@ -1123,6 +1080,17 @@ async def profile_prompt(message, state, field):
         ),
         "position": "Введи должность или пропусти этот шаг.",
     }[field]
+    if data.get("profile_mode") == "admin":
+        text = {
+            "first": "Введи новое имя участника.",
+            "last": "Введи фамилию участника."
+            + (
+                " Фамилия обязательна."
+                if data.get("profile_required_surname")
+                else " Её можно пропустить."
+            ),
+            "position": "Введи должность участника или пропусти этот шаг.",
+        }[field]
     optional = field == "position" or (
         field == "last" and not data.get("profile_required_surname")
     )
@@ -1183,7 +1151,13 @@ async def profile_value(message, state, sessions, user_id, value):
                 raise ValueError(
                     "В команде требуется фамилия. Начни заполнение профиля заново."
                 )
-            member = await membership(session, user_id, team.id)
+            target_id = user_id
+            if data["profile_mode"] == "admin":
+                actor = await membership(session, user_id, team.id)
+                if actor.role != "admin":
+                    raise ValueError("Недостаточно прав.")
+                target_id = data["profile_user"]
+            member = await membership(session, target_id, team.id)
             member.first_name, member.last_name, member.position = first, last, position
     await state.set_state(None)
     await state.update_data(team_password=None, profile_first=None, profile_last=None)
@@ -1193,7 +1167,12 @@ async def profile_value(message, state, sessions, user_id, value):
         else f"Профиль в команде «{team.name}» сохранён."
     )
     await message.answer(
-        text, reply_markup=markup([[team_button("Открыть команду", team.id, "show")]])
+        text,
+        reply_markup=markup(
+            [[team_button("К участнику", team.id, "member_show", data["profile_user"])]]
+            if data["profile_mode"] == "admin"
+            else [[team_button("Открыть команду", team.id, "show")]]
+        ),
     )
 
 
@@ -1221,3 +1200,35 @@ async def skip_profile(callback: CallbackQuery, state: FSMContext, session_facto
             )
     except ValueError as error:
         await callback.message.answer(str(error))
+
+
+async def member_card(message, team, actor, target):
+    rows = [
+        [team_button("Изменить данные", team.id, "member_edit", target.user_id)],
+        [team_button("Изменить должность", team.id, "position", target.user_id)],
+    ]
+    if target.user_id != team.owner_id:
+        if actor.user_id == team.owner_id:
+            rows.append(
+                [
+                    team_button(
+                        (
+                            "Снять администратора"
+                            if target.role == "admin"
+                            else "Назначить администратором"
+                        ),
+                        team.id,
+                        "member" if target.role == "admin" else "admin",
+                        target.user_id,
+                    )
+                ]
+            )
+        if target.role != "admin" or actor.user_id == team.owner_id:
+            rows.append(
+                [team_button("Удалить участника", team.id, "remove", target.user_id)]
+            )
+    rows.append([team_button("К участникам", team.id, "members", 1)])
+    await message.answer(
+        f"{member_label(target)}\nРоль: {'Администратор' if target.role == 'admin' else 'Участник'}",
+        reply_markup=markup(rows),
+    )
