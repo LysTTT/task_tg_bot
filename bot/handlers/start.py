@@ -14,6 +14,7 @@ from aiogram.types import (
 )
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from bot.inline_markup import TaskInlineKeyboardMarkup
 from bot.menu import HOME, help_text, keyboard
 from core.services.terms import accept_current_terms, get_current_terms
 from core.services.users import delete_user, get_user, upsert_user
@@ -75,7 +76,7 @@ async def start(
         f"{greeting}\n\nОзнакомься с соглашением версии {terms.version} "
         "и политикой обработки персональных данных. Обычный текст в чате "
         "отправляется в Google Gemini для разбора задач.",
-        reply_markup=InlineKeyboardMarkup(
+        reply_markup=TaskInlineKeyboardMarkup(
             inline_keyboard=[
                 [InlineKeyboardButton(text="Соглашение", url=terms.url_terms)],
                 [
