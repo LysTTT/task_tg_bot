@@ -84,6 +84,9 @@ def create_app(settings=None, sessions=None):
                 app.state.notification_worker.cancel()
                 with suppress(asyncio.CancelledError):
                     await app.state.notification_worker
+            from core.services.speech import close_speech
+
+            await close_speech()
             if app.state.dispatcher is not None:
                 await app.state.dispatcher.fsm.close()
                 await app.state.bot.session.close()

@@ -44,6 +44,9 @@ async def main() -> None:
         log_cleanup.cancel()
         with suppress(asyncio.CancelledError):
             await log_cleanup
+        from core.services.speech import close_speech
+
+        await close_speech()
         await dispatcher.fsm.close()
         await bot.session.close()
         await engine.dispose()
