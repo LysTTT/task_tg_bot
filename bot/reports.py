@@ -11,6 +11,7 @@ from sqlalchemy.dialects.postgresql import insert
 
 from bot.handlers.tasks import ACTIVE, card, keyboard, TaskNavigation
 from bot.messages import telegram_text
+from bot.report_schedule import report_date
 from core.services.admin import settings_values
 from core.services.teams import CLOSED
 from bot.notifications import send_notifications
@@ -147,22 +148,18 @@ async def tick(bot: Bot, sessions) -> None:
                         "Напоминание не отправлено: %s", type(error).__name__
                     )
     for user in users:
-        local = now.astimezone(zones[user.telegram_id])
+        zone = zones[user.telegram_id]
         for label, kind, report_time in (
             ("Утренний", "morning", user.morning_report_time),
             ("Вечерний", "evening", user.evening_report_time),
         ):
             if report_time is None:
                 continue
-            scheduled = datetime.combine(
-                local.date(), report_time, local.tzinfo
-            ).astimezone(UTC)
-            if not scheduled <= now < scheduled + grace:
+            day = report_date(now, zone, report_time, grace)
+            if day is None:
                 continue
-            start = datetime.combine(local.date(), time.min, local.tzinfo)
-            end = datetime.combine(
-                local.date() + timedelta(days=1), time.min, local.tzinfo
-            )
+            start = datetime.combine(day, time.min, zone)
+            end = datetime.combine(day + timedelta(days=1), time.min, zone)
             completed_today = (
                 select(TaskEvent.id)
                 .where(
@@ -213,7 +210,7 @@ async def tick(bot: Bot, sessions) -> None:
             )
             body = telegram_text(
                 config[f"report_template_{kind}"].format(
-                    date=local.strftime("%d.%m.%Y"),
+                    date=day.strftime("%d.%m.%Y"),
                     tasks=summary,
                     completed=completed,
                     overdue=overdue_count,
@@ -235,7 +232,7 @@ async def tick(bot: Bot, sessions) -> None:
                     bot,
                     sessions,
                     user.telegram_id,
-                    f"report:{label}:{local.date()}",
+                    f"report:{label}:{day}",
                     now,
                     body,
                     InlineKeyboardMarkup(inline_keyboard=rows) if rows else None,
