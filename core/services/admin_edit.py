@@ -7,6 +7,7 @@ from sqlalchemy import delete
 from core.models import (
     Assignment,
     AssignmentEvent,
+    next_task_number,
     AssignmentStatus,
     Notification,
     Recurrence,
@@ -120,6 +121,8 @@ async def edit_task(session, task, data):
     raw_rule = data.get("recurrence", task.recurrence)
     rule = Recurrence(str(raw_rule)) if raw_rule else None
     status = TaskStatus(str(data.get("status", task.status.value)))
+    if owner_id != task.user_id:
+        task.number = await session.scalar(next_task_number(owner_id))
     task.user_id, task.title, task.short_title, task.due_at = (
         owner_id,
         title,

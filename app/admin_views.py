@@ -227,13 +227,14 @@ def render(
             rows.append(
                 (
                     h(task.id),
+                    h(task.number),
                     h(task.user_id),
                     h(task.title) + edit,
                     h(task.due_at),
                     control + remove,
                 )
             )
-        content = table(("Номер", "Владелец", "Название", "Срок UTC", "Статус"), rows)
+        content = table(("ID", "Личный №", "Владелец", "Название", "Срок UTC", "Статус"), rows)
     elif view == "teams":
         for team in records:
             control = f'<a href="/admin?view=members&amp;team_id={team.id}">Открыть участников</a>'

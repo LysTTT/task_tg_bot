@@ -114,6 +114,7 @@ async def choose_task(
             CommandObject(command="task", args=str(task.id)),
             session_factory,
             user_id=callback.from_user.id,
+            internal_id=True,
         )
     elif data.purpose == "delegate":
         from bot.handlers.teams import team_list
@@ -213,5 +214,5 @@ async def deadline_value(
             )
     await state.set_state(None)
     await show_task(
-        message, CommandObject(command="task", args=str(task.id)), session_factory
+        message, CommandObject(command="task", args=str(task.id)), session_factory, internal_id=True
     )

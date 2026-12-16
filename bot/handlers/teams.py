@@ -619,11 +619,11 @@ async def team_value(
             )
             await profile_prompt(message, state, "first")
         elif step == "delegate":
-            from core.services.tasks import get_task
+            from core.services.tasks import get_task_by_number
 
             async with session_factory() as session:
-                task = await get_task(
-                    session, user_id=message.from_user.id, task_id=positive_id(text)
+                task = await get_task_by_number(
+                    session, user_id=message.from_user.id, number=positive_id(text)
                 )
             if task is None:
                 raise ValueError("Личная задача не найдена.")

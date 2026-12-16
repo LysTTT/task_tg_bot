@@ -205,7 +205,7 @@ async def tick(bot: Bot, sessions) -> None:
                 )
             summary = (
                 "\n".join(
-                    f"№{task.id} — {' '.join(task.title.split())[:100]}"
+                    f"№{task.number} — {' '.join(task.title.split())[:100]}"
                     for task in tasks
                 )
                 or "Нет задач."

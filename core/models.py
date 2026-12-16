@@ -17,6 +17,7 @@ from sqlalchemy import (
     false,
     func,
     text,
+    update,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -52,6 +53,7 @@ class User(Base):
     telegram_id: Mapped[int] = mapped_column(
         BigInteger, primary_key=True, autoincrement=False
     )
+    last_task_number: Mapped[int] = mapped_column(BigInteger, server_default="0")
     username: Mapped[str | None] = mapped_column(Text)
     first_name: Mapped[str] = mapped_column(Text)
     timezone: Mapped[str] = mapped_column(Text, server_default="Europe/Moscow")
@@ -94,9 +96,25 @@ class Recurrence(StrEnum):
     MONTHLY = "monthly"
 
 
+def next_task_number(user_id: int):
+    return (
+        update(User)
+        .where(User.telegram_id == user_id)
+        .values(last_task_number=User.last_task_number + 1)
+        .returning(User.last_task_number)
+    )
+
+
+def _allocate_task_number(context):
+    user_id = context.get_current_parameters()["user_id"]
+    return context.connection.scalar(next_task_number(user_id))
+
+
 class Task(Base):
     __tablename__ = "tasks"
+    number: Mapped[int] = mapped_column(BigInteger, default=_allocate_task_number)
     __table_args__ = (
+        UniqueConstraint("user_id", "number", name="uq_tasks_user_number"),
         UniqueConstraint("user_id", "creation_key", name="uq_tasks_user_creation_key"),
         CheckConstraint(
             "recurrence IS NULL OR (due_at IS NOT NULL AND recurrence_day BETWEEN 1 AND 31 "

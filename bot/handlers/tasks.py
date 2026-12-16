@@ -20,6 +20,7 @@ from core.models import Recurrence, Task, TaskComment, TaskStatus
 from core.services.tasks import (
     change_status,
     get_task,
+    get_task_by_number,
     postpone_task,
     set_recurrence,
     add_comment,
@@ -96,7 +97,7 @@ def card(task: Task, zone: ZoneInfo) -> str:
     repeat = f"\nПовтор: {RECURRENCES[task.recurrence]}" if task.recurrence else ""
     if task.recurrence == Recurrence.MONTHLY:
         repeat += f" ({task.recurrence_day}-го числа)"
-    return f"Задача №{task.id}\n{task.title}\nСтатус: {STATUSES[task.status]}\nСрок: {deadline}{repeat}"
+    return f"Задача №{task.number}\n{task.title}\nСтатус: {STATUSES[task.status]}\nСрок: {deadline}{repeat}"
 
 
 def keyboard(task: Task) -> InlineKeyboardMarkup:
@@ -275,6 +276,7 @@ async def show_task(
     session_factory: async_sessionmaker[AsyncSession],
     *,
     user_id: int | None = None,
+    internal_id: bool = False,
 ):
     if not (command.args or "").strip():
         from bot.handlers.task_picker import open_task_picker
@@ -296,7 +298,10 @@ async def show_task(
     owner_id = message.from_user.id if user_id is None else user_id
     async with session_factory() as session:
         user = await get_user(session, owner_id)
-        task = await get_task(session, user_id=owner_id, task_id=task_id)
+        if internal_id:
+            task = await get_task(session, user_id=owner_id, task_id=task_id)
+        else:
+            task = await get_task_by_number(session, user_id=owner_id, number=task_id)
     if task is None or user is None:
         await message.answer("Задача не найдена.")
         return
@@ -335,8 +340,8 @@ async def set_deadline(
         return
     async with session_factory.begin() as session:
         user = await get_user(session, message.from_user.id)
-        task = await get_task(
-            session, user_id=message.from_user.id, task_id=task_id, lock=True
+        task = await get_task_by_number(
+            session, user_id=message.from_user.id, number=task_id, lock=True
         )
         if task is not None and user is not None:
             zone = ZoneInfo(user.timezone)
@@ -410,7 +415,7 @@ async def list_tasks(
         return
     await ensure_labels(settings, session_factory, owner_id, list(tasks[:PAGE_SIZE]))
     lines = [
-        f"№{task.id} — {' '.join(task.title.split())[:160]} ({STATUSES[task.status]})"
+        f"№{task.number} — {' '.join(task.title.split())[:160]} ({STATUSES[task.status]})"
         for task in tasks[:PAGE_SIZE]
     ]
     rows = [
@@ -458,7 +463,7 @@ async def navigate_tasks(
         CommandObject(command=action, args=str(callback_data.number)),
         session_factory,
         user_id=callback.from_user.id,
-        **({"settings": settings} if action != "task" else {}),
+        **({"settings": settings} if action != "task" else {"internal_id": True}),
     )
 
 
@@ -564,7 +569,7 @@ async def task_comments(
             reply_markup=menu_keyboard("Задачи"),
         )
         return
-    lines = [f"Комментарии к задаче №{task.id}"]
+    lines = [f"Комментарии к задаче №{task.number}"]
     zone = ZoneInfo(user.timezone)
     for comment in comments[:2]:
         lines.append(

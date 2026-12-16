@@ -29,6 +29,16 @@ async def create_task(
         local = due_at.astimezone(ZoneInfo(user.timezone))
         recurrence_day = recurrence_day or local.day
         recurrence_time = recurrence_time or local.time()
+    if creation_key is not None:
+        # Serialize retries before allocating a number, including concurrent saves.
+        await session.scalar(
+            select(User.telegram_id).where(User.telegram_id == user_id).with_for_update(key_share=True)
+        )
+        existing = await session.scalar(select(Task).where(
+            Task.user_id == user_id, Task.creation_key == creation_key,
+        ))
+        if existing is not None:
+            return existing
     statement = insert(Task).values(
         user_id=user_id, title=title, short_title=short_title, status=TaskStatus.NEW,
         due_at=due_at, creation_key=creation_key, recurrence=recurrence,
@@ -47,6 +57,13 @@ async def get_task(
     session: AsyncSession, *, user_id: int, task_id: int, lock: bool = False
 ) -> Task | None:
     query = select(Task).where(Task.id == task_id, Task.user_id == user_id)
+    return await session.scalar(query.with_for_update() if lock else query)
+
+
+async def get_task_by_number(
+    session: AsyncSession, *, user_id: int, number: int, lock: bool = False
+) -> Task | None:
+    query = select(Task).where(Task.user_id == user_id, Task.number == number)
     return await session.scalar(query.with_for_update() if lock else query)
 
 

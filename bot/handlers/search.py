@@ -77,7 +77,7 @@ async def show_results(
     if filters.overdue:
         lines.append("Просроченные незавершённые задачи")
     lines.extend(
-        f"№{task.id} — {' '.join(task.title.split())[:80]} ({STATUSES[task.status]})"
+        f"№{task.number} — {' '.join(task.title.split())[:80]} ({STATUSES[task.status]})"
         for task in tasks[:PAGE_SIZE]
     )
     if not tasks:
