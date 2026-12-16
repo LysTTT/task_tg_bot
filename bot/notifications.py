@@ -10,7 +10,7 @@ from aiogram.exceptions import (
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from sqlalchemy import select
 
-from core.models import Notification, Assignment
+from core.models import Notification, Assignment, User
 from bot.assignment_views import assignment_keyboard
 from core.services.terms import has_current_consent
 
@@ -23,7 +23,9 @@ async def send_notifications(bot, sessions) -> None:
         ids = list(
             await session.scalars(
                 select(Notification.id)
+                .join(User, User.telegram_id == Notification.user_id)
                 .where(
+                    ~User.is_blocked,
                     Notification.delivered_at.is_(None),
                     Notification.next_attempt_at <= now,
                 )
@@ -44,7 +46,7 @@ async def send_notifications(bot, sessions) -> None:
             )
             if item is None:
                 continue
-            if not await has_current_consent(session, item.user_id):
+            if not await has_current_consent(session, item.user_id, require_active=True):
                 item.next_attempt_at = now + timedelta(hours=24)
                 continue
             assignment = (

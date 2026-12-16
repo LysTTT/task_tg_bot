@@ -11,17 +11,21 @@ async def get_current_terms(session: AsyncSession) -> TermsVersion | None:
     return result.one_or_none()
 
 
-async def has_current_consent(session: AsyncSession, telegram_id: int) -> bool:
-    accepted_id = await session.scalar(
-        select(User.telegram_id)
-        .join(TermsVersion, User.terms_version == TermsVersion.version)
-        .where(
-            User.telegram_id == telegram_id,
-            User.terms_accepted_at.is_not(None),
-            TermsVersion.is_current.is_(True),
-        )
-    )
-    return accepted_id is not None
+async def profile_access(session: AsyncSession, telegram_id: int) -> tuple[bool, bool]:
+    """Return blocking and consent independently, including for new users."""
+    row = (await session.execute(
+        select(User.is_blocked, User.terms_accepted_at.is_not(None) & TermsVersion.is_current.is_(True))
+        .outerjoin(TermsVersion, User.terms_version == TermsVersion.version)
+        .where(User.telegram_id == telegram_id)
+    )).one_or_none()
+    return (row[0], row[1]) if row else (False, False)
+
+
+async def has_current_consent(
+    session: AsyncSession, telegram_id: int, *, require_active: bool = False
+) -> bool:
+    blocked, accepted = await profile_access(session, telegram_id)
+    return accepted and not (require_active and blocked)
 
 
 async def accept_current_terms(

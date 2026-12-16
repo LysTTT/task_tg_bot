@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError
-from sqlalchemy import or_, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -149,6 +149,16 @@ async def membership(session: AsyncSession, user_id: int, team_id: int) -> TeamM
     return member
 
 
+async def discard_pending_cards(session, assignment_id):
+    await session.execute(
+        delete(Notification).where(
+            Notification.assignment_id == assignment_id,
+            Notification.delivered_at.is_(None),
+            Notification.kind == "assignment",
+        )
+    )
+
+
 async def manage_member(
     session: AsyncSession, *, actor_id: int, team_id: int, user_id: int, action: str
 ) -> None:
@@ -183,7 +193,9 @@ async def manage_member(
             )
         ).all()
         for item in assignments:
+            await discard_pending_cards(session, item.id)
             item.status = AssignmentStatus.CANCELLED
+            item.updated_at = datetime.now(UTC)
             session.add(
                 AssignmentEvent(
                     assignment_id=item.id, actor_id=actor_id, status=item.status.value
@@ -262,9 +274,9 @@ async def create_assignment(
     else:
         await membership(session, issuer_id, team_id)
         await membership(session, assignee_id, team_id)
-    if not await has_current_consent(session, assignee_id):
+    if not await has_current_consent(session, assignee_id, require_active=True):
         raise ValueError(
-            "Исполнитель должен открыть бота и принять действующие документы."
+            "Исполнитель недоступен или не принял действующие документы."
         )
     if task_id is not None:
         task = await get_task(session, user_id=issuer_id, task_id=task_id, lock=True)
@@ -354,6 +366,7 @@ async def assignment_message(
         Notification(
             user_id=other,
             assignment_id=item.id,
+            kind="discussion",
             body=discussion_text(item, author_name, body),
         )
     )
@@ -411,6 +424,7 @@ async def transition_assignment(
             body=note,
             message_id=message_id,
         )
+    await discard_pending_cards(session, item.id)
     item.status = target
     item.updated_at = datetime.now(UTC)
     session.add(

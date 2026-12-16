@@ -227,12 +227,13 @@ async def edit_assignment(session, target, data):
     title = short_text(data.get("title"), 500, required=True)
     due = deadline(data.get("due_at"))
     status = AssignmentStatus(str(data.get("status", item.status.value)))
-    # Replace pending old snapshots after an administrative correction.
-    await session.execute(
-        delete(Notification).where(
-            Notification.assignment_id == item.id, Notification.delivered_at.is_(None)
-        )
+    # Keep undelivered discussion only for the original participants.
+    obsolete = delete(Notification).where(
+        Notification.assignment_id == item.id, Notification.delivered_at.is_(None)
     )
+    if team_id == item.team_id and {issuer, assignee} == {item.issuer_id, item.assignee_id}:
+        obsolete = obsolete.where(Notification.kind != "discussion")
+    await session.execute(obsolete)
     old_status = item.status
     item.team_id, item.issuer_id, item.assignee_id, item.task_id = (
         team_id,

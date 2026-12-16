@@ -1008,7 +1008,7 @@ async def select_inline_recipient(inline_query, session_factory):
     from core.services.terms import has_current_consent
 
     async with session_factory() as session:
-        if not await has_current_consent(session, inline_query.from_user.id):
+        if not await has_current_consent(session, inline_query.from_user.id, require_active=True):
             await inline_query.answer([], is_personal=True, cache_time=0)
             return
         mine = aliased(TeamMember)
@@ -1025,6 +1025,7 @@ async def select_inline_recipient(inline_query, session_factory):
         )
         query = query.where(
             User.telegram_id != inline_query.from_user.id,
+            ~User.is_blocked,
             TeamMember.first_name.is_not(None),
         )
         if inline_query.query.strip():

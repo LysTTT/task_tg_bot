@@ -488,3 +488,75 @@ async def test_admin_can_edit_business_data_but_not_telegram_identity(sessions):
             assert await session.get(Team, team_id) is None
             assert await session.get(Assignment, item.id) is None
             assert await session.get(User, 1001) is not None
+
+
+@pytest.mark.asyncio
+async def test_edit_keeps_pending_discussion_and_replaces_cards(sessions):
+    from core.services.admin_edit import edit_assignment
+
+    team_id = await seed_team(sessions)
+    async with sessions.begin() as session:
+        item = await create_assignment(
+            session, issuer_id=1001, assignee_id=1002, team_id=team_id, title="Отчёт"
+        )
+        await assignment_message(
+            session, user_id=1002, assignment_id=item.id, body="Вопрос", message_id=7
+        )
+        await edit_assignment(session, item.id, {"title": "Отчёт за май"})
+        notices = (await session.scalars(select(Notification))).all()
+        assert [n.user_id for n in notices if "Вопрос" in n.body] == [1001]
+        assert sorted(n.user_id for n in notices if "Отчёт за май" in n.body) == [1001, 1002]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("leave", [False, True])
+async def test_cancel_removes_pending_assignment_card(sessions, leave):
+    from core.services.teams import manage_member, transition_assignment
+
+    team_id = await seed_team(sessions)
+    async with sessions.begin() as session:
+        item = await create_assignment(
+            session, issuer_id=1001, assignee_id=1002, team_id=team_id, title="Отчёт"
+        )
+        if leave:
+            await manage_member(
+                session, actor_id=1002, user_id=1002, team_id=team_id, action="leave"
+            )
+        else:
+            await transition_assignment(
+                session, user_id=1001, assignment_id=item.id, action="cancelled"
+            )
+        notice = (await session.scalars(select(Notification))).one()
+        assert "отменено" in notice.body.lower()
+
+
+@pytest.mark.asyncio
+async def test_blocked_profile_cannot_receive_notifications_or_use_commands(sessions):
+    from bot.notifications import send_notifications
+    from bot.terms_middleware import TermsMiddleware
+
+    team_id = await seed_team(sessions)
+    async with sessions.begin() as session:
+        await create_assignment(
+            session, issuer_id=1001, assignee_id=1002, team_id=team_id, title="Отчёт"
+        )
+        (await session.get(User, 1002)).is_blocked = True
+    bot = AsyncMock()
+    await send_notifications(bot, sessions)
+    bot.send_message.assert_not_awaited()
+    from aiogram.types import Message
+    message = Message(
+        message_id=1, date=datetime.now(UTC), text="/tasks",
+        chat={"id": 1002, "type": "private"},
+        from_user={"id": 1002, "is_bot": False, "first_name": "Пётр"},
+    ).as_(bot)
+    handler = AsyncMock()
+    await TermsMiddleware()(handler, message, {"session_factory": sessions, "bot": bot})
+    handler.assert_not_awaited()
+    assert "заблокирован" in bot.await_args.args[0].text.lower()
+    async with sessions.begin() as session:
+        (await session.get(User, 1002)).is_blocked = False
+    await send_notifications(bot, sessions)
+    bot.send_message.assert_awaited_once()
+    await TermsMiddleware()(handler, message, {"session_factory": sessions, "bot": bot})
+    handler.assert_awaited_once()

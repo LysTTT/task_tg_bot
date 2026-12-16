@@ -35,7 +35,7 @@ async def deliver(
     bot: Bot, sessions, user_id: int, key: str, now: datetime, message: str, markup=None
 ):
     async with sessions.begin() as session:
-        if not await has_current_consent(session, user_id):
+        if not await has_current_consent(session, user_id, require_active=True):
             return
         claimed = await session.scalar(
             insert(Delivery)
