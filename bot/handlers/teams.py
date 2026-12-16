@@ -18,6 +18,7 @@ from sqlalchemy import or_, select
 from bot.menu import TEAM_BUTTONS, keyboard
 from bot.notifications import send_notifications
 from bot.assignment_views import assignment_keyboard
+from core.services.text_search import contains_text
 from core.config import BotSettings
 from core.services.gemini import parse_task
 from core.services.llm_requests import record_parse_result
@@ -1031,12 +1032,8 @@ async def select_inline_recipient(inline_query, session_factory):
         if inline_query.query.strip():
             query = query.where(
                 or_(
-                    TeamMember.first_name.icontains(
-                        inline_query.query.strip(), autoescape=True
-                    ),
-                    TeamMember.last_name.icontains(
-                        inline_query.query.strip(), autoescape=True
-                    ),
+                    contains_text(TeamMember.first_name, inline_query.query.strip()),
+                    contains_text(TeamMember.last_name, inline_query.query.strip()),
                 )
             )
         users = (

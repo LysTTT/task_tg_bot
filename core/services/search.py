@@ -5,6 +5,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validato
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.services.text_search import contains_text
 from core.config import BotSettings
 from core.models import Task, TaskStatus
 from core.services.gemini import generate_json
@@ -86,7 +87,7 @@ async def find_tasks(
         raise ValueError("Неверные параметры поиска.")
     query = select(Task).where(Task.user_id == user_id)
     if filters.terms:
-        query = query.where(or_(*(Task.title.icontains(term, autoescape=True) for term in filters.terms)))
+        query = query.where(or_(*(contains_text(Task.title, term) for term in filters.terms)))
     if filters.statuses:
         query = query.where(Task.status.in_(filters.statuses))
     if filters.due_from:

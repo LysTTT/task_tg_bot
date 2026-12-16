@@ -21,6 +21,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.admin_views import TITLES, render
+from core.services.text_search import contains_text
 from core.config import WebSettings
 from core.database import create_db_engine
 from core.logging_config import LOG_PATH, clear_logs_monthly, setup_logging
@@ -280,7 +281,7 @@ def create_app(settings=None, sessions=None):
                         query = query.where(
                             cast(column, Text).startswith(q, autoescape=True)
                             if field.endswith("id")
-                            else cast(column, Text).icontains(q, autoescape=True)
+                            else contains_text(cast(column, Text), q)
                         )
                 order = User.telegram_id if view == "users" else model.id
                 records = list(

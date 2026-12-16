@@ -1375,3 +1375,14 @@ async def test_team_recipient_names_and_admin_only_position_settings(sessions,mo
         await teams.team_value(msg,state,sessions,AsyncMock(),None)
     async with sessions() as session:
         assert (await session.get(TeamMember,(team.id,1002))).position=='Главный инженер'
+
+
+@pytest.mark.asyncio
+async def test_russian_search_preserves_literals_in_c_locale(sessions):
+    from sqlalchemy import literal
+    from core.services.text_search import contains_text
+
+    async with sessions() as session:
+        title = literal("Ёлка_100%").collate("C")
+        assert await session.scalar(select(contains_text(title, "ёлКА_100%")))
+        assert not await session.scalar(select(contains_text(title, "ёлка%100")))
