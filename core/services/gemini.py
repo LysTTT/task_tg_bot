@@ -15,10 +15,13 @@ class TaskDraft(BaseModel):
     recurrence: Literal["daily", "weekly", "monthly"] | None = None
     recurrence_day: int | None = Field(default=None, ge=1, le=31)
     title: str = Field(max_length=500)
+    short_title: str = Field(default="", max_length=80)
     due_at: AwareDatetime | None = Field(strict=True)
 
     @model_validator(mode="after")
     def validate_result(self) -> "TaskDraft":
+        if len(self.short_title.split()) > 2:
+            raise ValueError("Краткое описание — до двух слов.")
         if bool(self.title) != (self.kind != "not_task"):
             raise ValueError("Название нужно только для задачи.")
         if self.due_at is not None and self.kind != "task":
@@ -43,6 +46,7 @@ async def parse_task(
             "Для приветствия, обычного вопроса, бессмыслицы и текста без задачи верни "
             "kind=not_task, пустой title и due_at=null. "
             "Для задачи верни kind=task и краткое русское название действия без срока. "
+            "В short_title верни описание задачи одним или двумя словами для кнопки. "
             "Если срока в сообщении нет, верни due_at=null. "
             "Выдели явное повторение каждый день, каждую неделю или каждый месяц в recurrence "
             "как daily, weekly или monthly. Для разовой задачи верни recurrence=null. "
@@ -72,9 +76,10 @@ async def parse_task(
                     "recurrence": {"type": "STRING", "enum": ["daily", "weekly", "monthly"], "nullable": True},
                     "recurrence_day": {"type": "INTEGER", "nullable": True},
                     "title": {"type": "STRING"},
+                    "short_title": {"type": "STRING"},
                     "due_at": {"type": "STRING", "nullable": True},
                 },
-                "required": ["kind", "title", "due_at", "recurrence", "recurrence_day"],
+                "required": ["kind", "title", "short_title", "due_at", "recurrence", "recurrence_day"],
             },
         },
     }

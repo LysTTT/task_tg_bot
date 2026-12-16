@@ -29,7 +29,9 @@ PROFILE_COMMANDS = {
 
 
 @router.message(F.text.in_({HOME, HELP, CANCEL, *SECTIONS, *ACTIONS}))
-async def open_menu(message: Message, state: FSMContext, session_factory) -> None:
+async def open_menu(
+    message: Message, state: FSMContext, session_factory, settings: BotSettings
+) -> None:
     data = await state.get_data()
     section = data.get("menu_section", HOME)
     await state.set_state(None)
@@ -42,11 +44,24 @@ async def open_menu(message: Message, state: FSMContext, session_factory) -> Non
         await message.answer("Ввод отменён.", reply_markup=keyboard(section))
     elif label == HOME or label in SECTIONS:
         await state.update_data(menu_section=label)
-        await message.answer(label, reply_markup=keyboard(label))
+        await message.answer(
+            SECTIONS[label][1] if label in SECTIONS else "Выбери действие в меню.",
+            reply_markup=keyboard(label),
+        )
     else:
         command, _, prompt = ACTIONS[label]
         if command == "ai":
             await message.answer(prompt, reply_markup=keyboard(section))
+        elif command in ("task", "deadline"):
+            from bot.handlers.task_picker import open_task_picker
+
+            await open_task_picker(
+                message,
+                session_factory,
+                message.from_user.id,
+                "card" if command == "task" else "deadline",
+                settings=settings,
+            )
         elif prompt:
             await state.update_data(menu_command=command)
             await state.set_state(WAITING_FOR_VALUE)
@@ -56,11 +71,15 @@ async def open_menu(message: Message, state: FSMContext, session_factory) -> Non
         elif command in PROFILE_COMMANDS:
             await PROFILE_COMMANDS[command](message, session_factory)
         else:
-            await TASK_COMMANDS[command](message, CommandObject(command=command), session_factory)
+            await TASK_COMMANDS[command](
+                message, CommandObject(command=command), session_factory
+            )
 
 
 @router.message(StateFilter(WAITING_FOR_VALUE), F.text, ~F.text.startswith("/"))
-async def receive_value(message: Message, state: FSMContext, session_factory, settings: BotSettings) -> None:
+async def receive_value(
+    message: Message, state: FSMContext, session_factory, settings: BotSettings
+) -> None:
     data = await state.get_data()
     command = data["menu_command"]
     await state.set_state(None)

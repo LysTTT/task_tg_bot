@@ -74,3 +74,20 @@ async def send_notifications(bot, sessions) -> None:
             else:
                 item.delivered_at = now
                 item.error_type = None
+
+
+async def notification_worker(bot, sessions):
+    import asyncio
+    from core.services.llm_requests import purge_old_requests
+
+    counter = 0
+    while True:
+        try:
+            await send_notifications(bot, sessions)
+            if counter % 3600 == 0:
+                async with sessions.begin() as session:
+                    await purge_old_requests(session)
+        except Exception as error:
+            logger.warning("Очередь уведомлений: %s", type(error).__name__)
+        counter += 1
+        await asyncio.sleep(1)

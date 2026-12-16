@@ -116,6 +116,7 @@ class Task(Base):
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.telegram_id"), index=True)
     title: Mapped[str] = mapped_column(Text)
+    short_title: Mapped[str | None] = mapped_column(Text)
     status: Mapped[TaskStatus] = mapped_column(
         _task_status_type("task_status"),
         server_default=TaskStatus.NEW.value,
@@ -178,6 +179,8 @@ class LlmRequest(Base):
     status: Mapped[str] = mapped_column(Text)
     duration_ms: Mapped[int] = mapped_column(Integer)
     error_type: Mapped[str | None] = mapped_column(Text)
+    request_text: Mapped[str | None] = mapped_column(Text)
+    result_text: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -189,6 +192,7 @@ class Team(Base):
         ForeignKey("users.telegram_id", ondelete="CASCADE"), index=True
     )
     password_hash: Mapped[str | None] = mapped_column(Text)
+    require_last_name: Mapped[bool] = mapped_column(Boolean, server_default="false")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -206,6 +210,9 @@ class TeamMember(Base):
         ForeignKey("users.telegram_id", ondelete="CASCADE"), primary_key=True
     )
     role: Mapped[str] = mapped_column(Text, server_default="member")
+    first_name: Mapped[str | None] = mapped_column(Text)
+    last_name: Mapped[str | None] = mapped_column(Text)
+    position: Mapped[str | None] = mapped_column(Text)
 
 
 class AssignmentStatus(StrEnum):

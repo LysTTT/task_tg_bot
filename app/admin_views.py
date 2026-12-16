@@ -9,6 +9,7 @@ TITLES = {
     "users": "Пользователи",
     "tasks": "Задачи",
     "teams": "Команды",
+    "members": "Участники команды",
     "requests": "Запросы ИИ",
     "assignments": "Поручения",
     "audit": "Действия администратора",
@@ -30,7 +31,7 @@ def h(value):
 
 
 def form(token, action, target, fields, label):
-    return f'<form method="post" action="/admin/action"><input type="hidden" name="csrf" value="{h(token)}"><input type="hidden" name="action" value="{h(action)}"><input type="hidden" name="target" value="{h(target)}">{fields}<button>{h(label)}</button></form>'
+    return f'<form method="post" action="/admin/action"><input type="hidden" name="return_to" value=""><input type="hidden" name="csrf" value="{h(token)}"><input type="hidden" name="action" value="{h(action)}"><input type="hidden" name="target" value="{h(target)}">{fields}<button>{h(label)}</button></form>'
 
 
 def table(headers, rows):
@@ -55,10 +56,13 @@ def render(
     values=None,
     logs="",
     notice="",
+    field="name",
+    team_id=0,
 ):
     nav = "".join(
         f'<a class="{"active" if key==view else ""}" href="/admin?view={key}">{title}</a>'
         for key, title in TITLES.items()
+        if key != "members"
     )
     cards = "".join(
         f'<div class="metric"><span>{h(label)}</span><strong>{number}</strong></div>'
@@ -138,19 +142,29 @@ def render(
         content = table(("Номер", "Владелец", "Название", "Срок UTC", "Статус"), rows)
     elif view == "teams":
         for team in records:
-            control = (
-                form(
-                    token,
-                    "delete_team",
-                    team.id,
-                    '<label><input type="checkbox" name="confirm" value="yes" required> Вместе с поручениями</label>',
-                    "Удалить",
-                )
-                if team.id
-                else "Служебная команда"
-            )
+            control = f'<a href="/admin?view=members&amp;team_id={team.id}">Открыть участников</a>'
             rows.append((h(team.id), h(team.name), h(team.owner_id), control))
-        content = table(("Номер", "Название", "Владелец", "Действия"), rows)
+        content = table(("Номер", "Название", "Владелец", "Участники"), rows)
+    elif view == "members":
+        for member, user in records:
+            name = (
+                " ".join(filter(None, (member.first_name, member.last_name)))
+                or "Имя не заполнено"
+            )
+            fields = f'<input type="hidden" name="team_id" value="{team_id}"><label>Должность<input name="position" maxlength="100" value="{h(member.position or "")}"></label>'
+            rows.append(
+                (
+                    h(name),
+                    h(member.position),
+                    h(member.role),
+                    form(
+                        token, "member_position", user.telegram_id, fields, "Сохранить"
+                    ),
+                )
+            )
+        content = '<p><a href="/admin?view=teams">К командам</a></p>' + table(
+            ("Имя и фамилия", "Должность", "Роль", "Изменить должность"), rows
+        )
     elif view == "assignments":
         for item in records:
             control = (
@@ -193,6 +207,8 @@ def render(
                     item.status,
                     item.duration_ms,
                     item.error_type,
+                    item.request_text,
+                    item.result_text,
                 )
             )
             for item in records
@@ -206,6 +222,8 @@ def render(
                 "Результат",
                 "Мс",
                 "Ошибка",
+                "Текст запроса",
+                "Ответ ИИ",
             ),
             rows,
         )
@@ -251,13 +269,39 @@ def render(
             "<p>Поля шаблонов — {date}, {tasks}, {completed}, {overdue}.</p></section>"
         )
     filters = ""
-    if view in ("users", "tasks", "teams", "assignments"):
-        filters = f'<form method="get"><input type="hidden" name="view" value="{view}"><label>Поиск<input name="q" value="{h(query)}"></label><button>Найти</button></form>'
+    categories = {
+        "users": {"name": "Имя", "id": "Telegram ID", "username": "Ник Telegram"},
+        "tasks": {
+            "title": "Название",
+            "id": "ID задачи",
+            "user_id": "ID владельца",
+            "status": "Статус",
+        },
+        "teams": {"name": "Название", "id": "ID команды", "owner_id": "ID владельца"},
+        "assignments": {
+            "title": "Название",
+            "id": "ID поручения",
+            "issuer_id": "ID заказчика",
+            "assignee_id": "ID исполнителя",
+        },
+    }
+    if view in categories:
+        options = "".join(
+            f'<option value="{key}" {"selected" if key == field else ""}>{label}</option>'
+            for key, label in categories[view].items()
+        )
+        filters = f'<form method="get" id="search-form"><input type="hidden" name="view" value="{view}"><label>Искать по<select name="field">{options}</select></label><label>Поиск<input name="q" value="{h(query)}" autocomplete="off"></label><button>Найти</button></form>'
     pages = ""
     if page > 1:
-        pages += f'<a href="/admin?{h(urlencode({"view":view,"q":query,"page":page-1}))}">← Назад</a> '
+        pages += f'<a href="/admin?{h(urlencode({"view":view,"q":query,"field":field,"team_id":team_id,"page":page-1}))}">← Назад</a> '
     if has_next:
-        pages += f'<a href="/admin?{h(urlencode({"view":view,"q":query,"page":page+1}))}">Дальше →</a>'
-    return f"""<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>TaskBot · {TITLES[view]}</title>
+        pages += f'<a href="/admin?{h(urlencode({"view":view,"q":query,"field":field,"team_id":team_id,"page":page+1}))}">Дальше →</a>'
+    page_html = f"""<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>TaskBot · {TITLES[view]}</title>
 <style>body{{margin:0;background:#f1f4f8;color:#182235;font:15px Inter,Arial,sans-serif}}*{{box-sizing:border-box}}aside{{background:#15273e;color:white;width:235px;position:fixed;inset:0 auto 0 0;padding:32px 20px}}aside strong{{display:block;font-size:25px;margin-bottom:32px}}a{{color:#2459a1}}aside a{{display:block;color:#dce7f7;padding:12px;text-decoration:none;border-radius:7px}}aside a.active{{background:#2b4668;color:white}}main{{margin-left:235px;padding:35px;max-width:1600px}}h1{{font-size:30px;margin-top:0}}h2{{font-size:20px}}.metrics{{display:flex;gap:14px;flex-wrap:wrap;margin-bottom:28px}}.metric{{background:white;border:1px solid #d8e0ea;border-radius:10px;padding:18px 24px;min-width:160px}}.metric span{{display:block;color:#53647a}}.metric strong{{display:block;font-size:30px;margin-top:8px}}.table{{overflow:auto;background:white;border:1px solid #d8e0ea;border-radius:10px}}table{{width:100%;border-collapse:collapse}}td,th{{padding:14px;text-align:left;vertical-align:top;border-bottom:1px solid #e4e9ef;max-width:380px;overflow-wrap:anywhere}}th{{background:#eaf0f7}}form{{display:flex;gap:8px;flex-wrap:wrap;align-items:end;margin:8px 0 14px}}label{{display:flex;flex-direction:column;gap:5px}}label:has(input[type=checkbox]){{flex-direction:row;align-items:center}}input,select,textarea{{font:inherit;border:1px solid #aebdd0;border-radius:5px;padding:8px;background:white;max-width:100%}}textarea{{width:520px}}button{{font:inherit;border:0;border-radius:5px;padding:10px 13px;background:#2459a1;color:white;cursor:pointer}}button:hover{{background:#163e75}}section{{background:white;border:1px solid #d8e0ea;border-radius:10px;padding:22px;margin-bottom:20px}}pre{{background:#15273e;color:#dce7f7;padding:20px;white-space:pre-wrap;overflow-wrap:anywhere;border-radius:10px}}.notice{{padding:14px;background:#e1f0e5;margin-bottom:20px}}.pages{{padding:20px 0}}@media(max-width:850px){{aside{{position:static;width:auto;padding:18px}}aside strong{{margin-bottom:12px}}aside a{{display:inline-block}}main{{margin-left:0;padding:20px}}}}</style></head>
-<body><aside><strong>TaskBot</strong><nav>{nav}</nav></aside><main><h1>{TITLES[view]}</h1><div class="metrics">{cards}</div>{'<p class="notice">'+h(notice)+'</p>' if notice else ''}{filters}{content}<div class="pages">{pages}</div></main></body></html>"""
+<body><aside><strong>TaskBot</strong><nav>{nav}</nav></aside><main><h1>{TITLES[view]}</h1><div class="metrics">{cards}</div>{'<p class="notice">'+h(notice)+'</p>' if notice else ''}{filters}<div id="results">{content}<nav>{pages}</nav></div></main><script src="/admin.js" defer></script></body></html>"""
+    current_url = "/admin?" + urlencode(
+        {"view": view, "q": query, "field": field, "team_id": team_id, "page": page}
+    )
+    return page_html.replace(
+        'name="return_to" value=""', 'name="return_to" value="' + h(current_url) + '"'
+    )

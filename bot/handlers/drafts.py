@@ -67,7 +67,7 @@ async def prepare_draft(
     except (ClientError, TimeoutError, ValueError, KeyError, IndexError, TypeError) as error:
         await record_parse_result(
             session_factory, settings, user_id=user_id, from_voice=from_voice,
-            duration_ms=int((perf_counter() - started) * 1000), error_type=type(error).__name__,
+            duration_ms=int((perf_counter() - started) * 1000), error_type=type(error).__name__, request_text=text, result_text=type(error).__name__,
         )
         nonce = uuid4().hex
         await state.update_data(ai_task={
@@ -81,7 +81,7 @@ async def prepare_draft(
         return
     await record_parse_result(
         session_factory, settings, user_id=user_id, from_voice=from_voice,
-        duration_ms=int((perf_counter() - started) * 1000),
+        duration_ms=int((perf_counter() - started) * 1000), request_text=text, result_text=draft.model_dump_json(),
     )
     await state.update_data(ai_input=None, ai_task={})
     if draft.kind == "not_task":
@@ -254,7 +254,7 @@ async def save(
         user = await get_user(session, callback.from_user.id)
         if user is not None:
             task = await create_task(
-                session, user_id=user.telegram_id, title=draft.title,
+                session, user_id=user.telegram_id, title=draft.title, short_title=draft.short_title or None,
                 due_at=draft.due_at.astimezone(UTC) if draft.due_at else None,
                 creation_key=data["nonce"],
                 recurrence=Recurrence(draft.recurrence) if draft.recurrence else None,

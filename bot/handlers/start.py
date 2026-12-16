@@ -37,7 +37,9 @@ async def start(
     if telegram_user is None:
         return
     await state.set_state(None)
-    await state.update_data(menu_section=HOME, menu_command=None, ai_input=None, start_assignment=None)
+    await state.update_data(
+        menu_section=HOME, menu_command=None, ai_input=None, start_assignment=None
+    )
 
     async with session_factory.begin() as session:
         user = await upsert_user(
@@ -276,6 +278,18 @@ async def accept_terms(
             telegram_id=callback.from_user.id,
             terms_id=callback_data.terms_id,
         )
+        if accepted:
+            from sqlalchemy import update, func
+            from core.models import Notification
+
+            await session.execute(
+                update(Notification)
+                .where(
+                    Notification.user_id == callback.from_user.id,
+                    Notification.delivered_at.is_(None),
+                )
+                .values(next_attempt_at=func.now())
+            )
 
     if accepted:
         await state.set_state(None)

@@ -735,8 +735,8 @@ async def test_team_assignment_full_cycle_permissions_and_notifications(sessions
     async with sessions.begin() as session:
         with pytest.raises(ValueError):
             await join_team(session, user_id=1002, team_id=number, password="wrong")
-        await join_team(session, user_id=1002, team_id=number, password="test-password")
-        await join_team(session, user_id=1002, team_id=number, password="test-password")
+        await join_team(session, user_id=1002, team_id=number, password="test-password", first_name="Пётр")
+        await join_team(session, user_id=1002, team_id=number, password="test-password", first_name="Пётр")
         assert await session.scalar(select(func.count()).select_from(TeamMember)) == 2
         item = await create_assignment(
             session,
@@ -813,7 +813,7 @@ async def test_team_assignment_full_cycle_permissions_and_notifications(sessions
 
 
 @pytest.mark.asyncio
-async def test_team_menu_creates_joins_and_assigns_without_ai(sessions, monkeypatch):
+async def test_team_menu_profiles_and_ai_assignment_deliver_immediately(sessions, monkeypatch):
     from aiogram import Bot, Dispatcher
     from aiogram.types import Update
     from bot.handlers import drafts, menu, start, tasks, teams
@@ -841,7 +841,11 @@ async def test_team_menu_creates_joins_and_assigns_without_ai(sessions, monkeypa
     redis.eval.return_value = 1
     ai = AsyncMock()
     monkeypatch.setattr(drafts, "parse_task", ai)
-    dispatcher = Dispatcher(session_factory=sessions, redis=redis)
+    from core.config import BotSettings
+    from core.services.gemini import TaskDraft
+    ai.return_value = TaskDraft(kind="task", title="Подготовить отчёт", short_title="Подготовить отчёт", due_at=None)
+    monkeypatch.setattr(teams, "parse_task", ai)
+    dispatcher = Dispatcher(session_factory=sessions, redis=redis, settings=BotSettings())
     dispatcher.message.outer_middleware(TermsMiddleware())
     dispatcher.callback_query.outer_middleware(TermsMiddleware())
     routers = (start.router, menu.router, teams.router, tasks.router, drafts.router)
@@ -866,14 +870,17 @@ async def test_team_menu_creates_joins_and_assigns_without_ai(sessions, monkeypa
         async with Bot("123456:test") as bot:
             monkeypatch.setattr(bot.session, "make_request", transport)
             for index, text in enumerate(
-                ("Создать команду", "Команда теста", "test-password"), 1
+                ("Создать команду", "Команда теста", "test-password", "Анна", "Иванова", "Менеджер"), 1
             ):
                 await send(bot, 1001, text, index)
             async with sessions() as session:
                 team = (await session.scalars(select(Team))).one()
             await send(bot, 1002, "Вступить в команду", 10)
             await send(bot, 1002, f"{team.id} test-password", 11)
-            await send(bot, 1001, "Выдать поручение", 12)
+            await send(bot, 1002, "Пётр", 12)
+            await send(bot, 1002, "Петров", 13)
+            await send(bot, 1002, "Инженер", 14)
+            await send(bot, 1001, "Выдать поручение", 15)
             for index, action in enumerate(
                 (
                     teams.TeamAction(team_id=team.id, action="assign"),
@@ -904,8 +911,8 @@ async def test_team_menu_creates_joins_and_assigns_without_ai(sessions, monkeypa
                     ),
                 )
             await send(bot, 1001, "Подготовить отчёт", 30)
-            await send(bot, 1001, "без срока", 31)
-            ai.assert_not_awaited()
+            ai.assert_awaited_once()
+            assert any(getattr(call.args[1], "chat_id", None) == 1002 and "Подготовить отчёт" in str(getattr(call.args[1], "text", "")) for call in transport.await_args_list)
     finally:
         dispatcher.sub_routers.clear()
         for router in routers:
@@ -1087,7 +1094,7 @@ async def test_inline_recipient_and_link_enforce_shared_team(sessions, monkeypat
             user.terms_version = "inline"
             user.terms_accepted_at = datetime.now(UTC)
         team = await create_team(session, owner_id=1001, name="inline-team", password="password-test")
-        await join_team(session, user_id=1002, team_id=team.id, password="password-test")
+        await join_team(session, user_id=1002, team_id=team.id, password="password-test", first_name="user1002")
     transport = AsyncMock()
     async with Bot("123456:test") as bot:
         monkeypatch.setattr(bot.session, "make_request", transport)
@@ -1137,3 +1144,219 @@ async def test_runtime_deduplicates_concurrent_updates_and_retries_failures():
     finally:
         await redis.delete(key, key + ":lock")
         await redis.aclose()
+
+
+@pytest.mark.asyncio
+async def test_reply_task_picker_deletes_press_and_routes_to_owned_task(sessions, monkeypatch):
+    import json
+    from aiogram import Bot, Dispatcher
+    from aiogram.types import Message, Update, User as TelegramUser, ReplyKeyboardMarkup
+    from aiogram.methods import SendMessage, DeleteMessage, AnswerCallbackQuery
+    from core.config import BotSettings
+    from bot.handlers import menu, tasks, task_picker
+    from bot.reply_navigation import ReplyInputMiddleware, ReplyRequestMiddleware, registry_key
+
+    async with sessions.begin() as session:
+        await upsert_user(session, telegram_id=1001, first_name="Owner", username=None)
+        await upsert_user(session, telegram_id=1002, first_name="Other", username=None)
+        mine = Task(user_id=1001, title="Купить хлеб на ужин", short_title="Купить хлеб")
+        session.add_all([mine, Task(user_id=1001, title="Закрытая задача", status=TaskStatus.COMPLETED), Task(user_id=1002, title="Чужая задача")])
+    cache = {}
+    redis = AsyncMock()
+    async def get(key): return cache.get(key)
+    async def put(key, value, **kwargs): cache[key] = value
+    redis.get.side_effect = get
+    redis.set.side_effect = put
+    config = BotSettings(_env_file=None, postgres_user="x", postgres_password="x", postgres_db="x", bot_token="123456:test")
+    dispatcher = Dispatcher(session_factory=sessions, settings=config, redis=redis)
+    dispatcher.message.outer_middleware(ReplyInputMiddleware(dispatcher))
+    routers = (menu.router, task_picker.router, tasks.router)
+    dispatcher.include_routers(*routers)
+    calls = []
+    async def transport(bot, method, **kwargs):
+        calls.append(method)
+        if isinstance(method, SendMessage):
+            return Message(message_id=len(calls)+100, date=datetime.now(UTC), chat={"id":method.chat_id,"type":"private"}, from_user=bot._me, text=method.text)
+        return True
+    try:
+        async with Bot("123456:test") as bot:
+            bot._me = TelegramUser(id=123456, is_bot=True, first_name="Bot")
+            monkeypatch.setattr(bot.session, "make_request", transport)
+            bot.session.middleware(ReplyRequestMiddleware(redis))
+            async def press(text, index):
+                await dispatcher.feed_update(bot, Update(update_id=index,message={"message_id":index,"date":1794981600,"chat":{"id":1001,"type":"private"},"from":{"id":1001,"is_bot":False,"first_name":"Owner"},"text":text}))
+            await press("Карточка задачи",1)
+            picker = next(call for call in calls if isinstance(call,SendMessage))
+            assert isinstance(picker.reply_markup, ReplyKeyboardMarkup)
+            labels = [button.text for row in picker.reply_markup.keyboard for button in row]
+            assert "1. Купить хлеб" in labels and not any("Чужая" in item or "Закрытая" in item for item in labels)
+            await press("1. Купить хлеб",2)
+            assert any(isinstance(call,SendMessage) and "Купить хлеб на ужин" in call.text for call in calls)
+            await press("Выполнена",3)
+            assert sum(isinstance(call,DeleteMessage) for call in calls)==3
+            assert not any(isinstance(call,AnswerCallbackQuery) for call in calls)
+            assert not any(isinstance(call,SendMessage) and call.text=="Статус сохранён." for call in calls)
+    finally:
+        dispatcher.sub_routers.clear()
+        for router in routers: router._parent_router=None
+    async with sessions() as session:
+        assert (await session.get(Task,mine.id)).status==TaskStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_team_identity_required_surname_and_self_assignment(sessions):
+    from core.models import TeamMember
+    from core.services.teams import create_team, join_team, create_assignment, member_label
+    async with sessions.begin() as session:
+        for number in (1001,1002):
+            await upsert_user(session,telegram_id=number,first_name="Telegram nickname",username="nickname")
+        team=await create_team(session,owner_id=1001,name="Team",password="password-test")
+        with pytest.raises(ValueError,match="имя"):
+            await join_team(session,user_id=1002,team_id=team.id,password="password-test")
+        assert await session.get(TeamMember,(team.id,1002)) is None
+        team.require_last_name=True
+        with pytest.raises(ValueError,match="фамилия"):
+            await join_team(session,user_id=1002,team_id=team.id,password="password-test",first_name="Пётр")
+        await join_team(session,user_id=1002,team_id=team.id,password="password-test",first_name="Пётр",last_name="Иванов",position="Инженер")
+        member=await session.get(TeamMember,(team.id,1002))
+        assert member_label(member)=="Пётр Иванов · Инженер"
+        with pytest.raises(ValueError,match="другого"):
+            await create_assignment(session,issuer_id=1001,assignee_id=1001,team_id=team.id,title="Self")
+
+
+@pytest.mark.asyncio
+async def test_assignment_discussion_is_sent_immediately_with_real_names(sessions, monkeypatch):
+    from aiogram import Bot
+    from aiogram.types import Message
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from core.models import TeamMember, Notification
+    from core.services.teams import create_team, join_team, create_assignment
+    from bot.handlers import teams
+    from bot.notifications import send_notifications
+    async with sessions.begin() as session:
+        session.add(TermsVersion(version="discussion",url_terms="https://example.org/t",url_privacy="https://example.org/p",is_current=True))
+        await session.flush()
+        for number in (1001,1002):
+            user=await upsert_user(session,telegram_id=number,first_name="TG Nick",username=None)
+            user.terms_version="discussion";user.terms_accepted_at=datetime.now(UTC)
+        team=await create_team(session,owner_id=1001,name="Project",password="password-test")
+        await session.flush()
+        owner=await session.get(TeamMember,(team.id,1001))
+        owner.first_name="Анна";owner.last_name="Иванова";owner.position="Руководитель"
+        await join_team(session,user_id=1002,team_id=team.id,password="password-test",first_name="Пётр",last_name="Петров",position="Инженер")
+        item=await create_assignment(session,issuer_id=1001,assignee_id=1002,team_id=team.id,title="Отчёт")
+    state=FSMContext(MemoryStorage(),StorageKey(bot_id=123456,chat_id=1001,user_id=1001))
+    await state.update_data(note_assignment=item.id,note_action="message")
+    transport=AsyncMock()
+    async with Bot("123456:test") as bot:
+        monkeypatch.setattr(bot.session,"make_request",transport)
+        message=Message(message_id=55,date=datetime.now(UTC),chat={"id":1001,"type":"private"},from_user={"id":1001,"is_bot":False,"first_name":"TG Nick"},text="Нужны ещё выводы").as_(bot)
+        await teams.assignment_note(message,state,sessions)
+    outbound=[call.args[1] for call in transport.await_args_list if hasattr(call.args[1],"text")]
+    assert any(call.chat_id==1002 and "Нужны ещё выводы" in call.text for call in outbound)
+    card=next(call.text for call in outbound if call.chat_id==1001 and "Заказчик:" in call.text)
+    assert "Анна Иванова · Руководитель" in card and "Пётр Петров · Инженер" in card
+    assert "Заказчик: 1001" not in card and "TG Nick" not in card
+    async with sessions() as session:
+        assert not await session.scalar(select(Notification.id).where(Notification.delivered_at.is_(None)))
+
+
+@pytest.mark.asyncio
+async def test_admin_prefix_search_members_and_save_keeps_section(sessions):
+    import httpx
+    from app.web import create_app, csrf_token
+    from core.config import WebSettings
+    from core.services.teams import create_team, join_team
+    config=WebSettings(_env_file=None,postgres_user="test",postgres_password="test",postgres_db="test",bot_token="123456:test",admin_password="test-admin-password")
+    async with sessions.begin() as session:
+        for number in (12301,12302,45601):
+            await upsert_user(session,telegram_id=number,first_name=f"person{number}",username=None)
+        team=await create_team(session,owner_id=12301,name="Web team",password="password-test")
+        await join_team(session,user_id=12302,team_id=team.id,password="password-test",first_name="Пётр",last_name="Петров")
+    app=create_app(config,sessions)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://test",auth=("admin","test-admin-password")) as client:
+        response=await client.get("/admin?view=users&field=id&q=123")
+        assert "person12301" in response.text and "person12302" in response.text and "person45601" not in response.text
+        assert 'id="results"' in response.text and '/admin.js' in response.text
+        assert (await client.get('/admin.js')).status_code==200
+        response=await client.get('/admin?view=teams')
+        assert 'Открыть участников' in response.text and 'Удалить все данные' not in response.text
+        response=await client.get(f'/admin?view=members&team_id={team.id}')
+        assert "Пётр Петров" in response.text
+        fields={"csrf":csrf_token(config),"action":"member_position","target":"12302","team_id":str(team.id),"position":"Инженер","return_to":f"/admin?view=members&team_id={team.id}"}
+        response=await client.post('/admin/action',data=fields)
+        assert response.status_code==303 and 'view=members' in response.headers['location']
+        response=await client.post('/admin/action',data=fields,headers={'X-Requested-With':'fetch'})
+        assert response.status_code==200 and response.json()['notice']=='Изменения сохранены'
+
+
+@pytest.mark.asyncio
+async def test_ai_content_retention_and_generated_task_labels(sessions,monkeypatch):
+    from datetime import timedelta
+    from core.models import LlmRequest
+    from core.config import BotSettings
+    from core.services.llm_requests import record_parse_result
+    from core.services import task_labels
+    config=BotSettings(_env_file=None,postgres_user="x",postgres_password="x",postgres_db="x",bot_token="123456:test",gemini_api_key="test-key")
+    async with sessions.begin() as session:
+        await upsert_user(session,telegram_id=1001,first_name="Test",username=None)
+        session.add(LlmRequest(user_id=1001,model="test",input_kind="text",status="success",duration_ms=0,created_at=datetime.now(UTC)-timedelta(days=8)))
+        task=Task(user_id=1001,title="Надо сходить за хлебом в магазин")
+        session.add(task)
+    await record_parse_result(sessions,config,user_id=1001,from_voice=False,duration_ms=1,request_text="Текст запроса",result_text="Ответ")
+    async with sessions() as session:
+        rows=list(await session.scalars(select(LlmRequest)))
+        assert len(rows)==1 and rows[0].request_text=="Текст запроса" and rows[0].result_text=="Ответ"
+    ai=AsyncMock(return_value='{"labels":[{"id":'+str(task.id)+',"short_title":"Купить хлеб"}]}')
+    monkeypatch.setattr(task_labels,"generate_json",ai)
+    await task_labels.ensure_labels(config,sessions,1001,[task])
+    assert task.short_title=="Купить хлеб"
+    await task_labels.ensure_labels(config,sessions,1001,[task])
+    ai.assert_awaited_once()
+    async with sessions() as session:
+        assert (await session.get(Task,task.id)).short_title=="Купить хлеб"
+
+
+@pytest.mark.asyncio
+async def test_team_recipient_names_and_admin_only_position_settings(sessions,monkeypatch):
+    from aiogram import Bot
+    from aiogram.types import CallbackQuery,Message
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from core.models import TeamMember
+    from core.services.teams import create_team,join_team
+    from bot.handlers import teams
+    async with sessions.begin() as session:
+        for number in (1001,1002):
+            await upsert_user(session,telegram_id=number,first_name="Nickname",username=None)
+        team=await create_team(session,owner_id=1001,name="Team",password="password-test")
+        await session.flush()
+        owner=await session.get(TeamMember,(team.id,1001))
+        owner.first_name="Анна";owner.last_name="Иванова"
+        await join_team(session,user_id=1002,team_id=team.id,password="password-test",first_name="Пётр",last_name="Петров",position="Инженер")
+    message=AsyncMock()
+    await teams.recipients(message,sessions,1001,team.id)
+    labels=[button.text for row in message.answer.await_args.kwargs['reply_markup'].inline_keyboard for button in row]
+    assert labels==["Пётр Петров · Инженер"]
+    state=FSMContext(MemoryStorage(),StorageKey(bot_id=123456,chat_id=1001,user_id=1001))
+    transport=AsyncMock()
+    async with Bot('123456:test') as bot:
+        monkeypatch.setattr(bot.session,'make_request',transport)
+        def callback(user_id):
+            msg=Message(message_id=1,date=datetime.now(UTC),chat={'id':user_id,'type':'private'},text='Team').as_(bot)
+            return CallbackQuery(id='test',from_user={'id':user_id,'is_bot':False,'first_name':'Nickname'},chat_instance='test',message=msg,data='test').as_(bot)
+        await teams.team_action(callback(1002),teams.TeamAction(team_id=team.id,action='position',user_id=1001),state,sessions)
+        assert await state.get_state() is None
+        await teams.team_action(callback(1001),teams.TeamAction(team_id=team.id,action='surname'),state,sessions)
+        async with sessions() as session:
+            from core.models import Team
+            assert (await session.get(Team,team.id)).require_last_name
+        await teams.team_action(callback(1001),teams.TeamAction(team_id=team.id,action='position',user_id=1002),state,sessions)
+        assert await state.get_state()=='teams:position'
+        msg=Message(message_id=2,date=datetime.now(UTC),chat={'id':1001,'type':'private'},from_user={'id':1001,'is_bot':False,'first_name':'Nickname'},text='Главный инженер').as_(bot)
+        await teams.team_value(msg,state,sessions,AsyncMock(),None)
+    async with sessions() as session:
+        assert (await session.get(TeamMember,(team.id,1002))).position=='Главный инженер'

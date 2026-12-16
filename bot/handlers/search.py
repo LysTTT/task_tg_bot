@@ -99,11 +99,11 @@ async def search_tasks(
         filters = await parse_search(settings, now.astimezone(ZoneInfo(user.timezone)), user.timezone, query)
     except (ClientError, TimeoutError, ValueError, KeyError, IndexError, TypeError) as error:
         await record_parse_result(session_factory, settings, user_id=user.telegram_id, from_voice=False,
-            duration_ms=int((perf_counter() - started) * 1000), error_type=type(error).__name__)
+            duration_ms=int((perf_counter() - started) * 1000), error_type=type(error).__name__, request_text=query, result_text=type(error).__name__)
         await ask_search(message, state, "Не удалось разобрать запрос. Отправь его ещё раз или нажми «Отмена ввода».")
         return
     await record_parse_result(session_factory, settings, user_id=user.telegram_id, from_voice=False,
-        duration_ms=int((perf_counter() - started) * 1000))
+        duration_ms=int((perf_counter() - started) * 1000), request_text=query, result_text=filters.model_dump_json())
     if filters.kind == "unclear":
         await ask_search(message, state, "Уточни, какие задачи найти. Например, «невыполненные задачи на завтра».")
         return

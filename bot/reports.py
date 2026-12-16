@@ -48,6 +48,8 @@ async def deliver(
 async def tick(bot: Bot, sessions) -> None:
     now = datetime.now(UTC)
     async with sessions.begin() as session:
+        from core.services.llm_requests import purge_old_requests
+        await purge_old_requests(session)
         config = await settings_values(session)
         grace = timedelta(minutes=config["delivery_grace_minutes"])
         offsets = config["reminder_offsets"]

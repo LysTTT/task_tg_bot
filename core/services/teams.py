@@ -67,9 +67,33 @@ async def create_team(
     raise ValueError("Не удалось подобрать номер команды. Попробуй ещё раз.")
 
 
-async def join_team(
-    session: AsyncSession, *, user_id: int, team_id: int, password: str
-) -> Team:
+def identity(first_name, last_name=None, position=None):
+    first_name = (first_name or "").strip()
+    last_name = (last_name or "").strip() or None
+    position = (position or "").strip() or None
+    if not 1 <= len(first_name) <= 80 or any(char in first_name for char in "\n\r"):
+        raise ValueError("Введи имя от 1 до 80 символов одной строкой.")
+    if any(
+        value and (len(value) > 100 or "\n" in value or "\r" in value)
+        for value in (last_name, position)
+    ):
+        raise ValueError("Фамилия и должность — до 100 символов одной строкой.")
+    return first_name, last_name, position
+
+
+def member_label(member):
+    if member is None or not member.first_name:
+        return "Имя не заполнено"
+    name = " ".join(filter(None, (member.first_name, member.last_name)))
+    return name + (f" · {member.position}" if member.position else "")
+
+
+async def participant_label(session, team_id, user_id):
+    member = await session.get(TeamMember, (team_id, user_id))
+    return member_label(member)
+
+
+async def verify_team_password(session, team_id, password):
     team = await session.get(Team, team_id)
     if team is None or team.id == 0:
         raise ValueError("Неверный номер команды или пароль.")
@@ -79,10 +103,40 @@ async def join_team(
         valid = False
     if not valid:
         raise ValueError("Неверный номер команды или пароль.")
+    return team
+
+
+async def join_team(
+    session: AsyncSession,
+    *,
+    user_id: int,
+    team_id: int,
+    password: str,
+    first_name: str | None = None,
+    last_name: str | None = None,
+    position: str | None = None,
+) -> Team:
+    team = await verify_team_password(session, team_id, password)
+    first_name, last_name, position = identity(first_name, last_name, position)
+    if team.require_last_name and not last_name:
+        raise ValueError("В этой команде фамилия обязательна.")
     await session.execute(
         insert(TeamMember)
-        .values(team_id=team.id, user_id=user_id)
-        .on_conflict_do_nothing()
+        .values(
+            team_id=team.id,
+            user_id=user_id,
+            first_name=first_name,
+            last_name=last_name,
+            position=position,
+        )
+        .on_conflict_do_update(
+            index_elements=[TeamMember.team_id, TeamMember.user_id],
+            set_={
+                "first_name": first_name,
+                "last_name": last_name,
+                "position": position,
+            },
+        )
     )
     return team
 
@@ -177,6 +231,8 @@ async def create_assignment(
     task_id=None,
     creation_key=None,
 ) -> Assignment:
+    if issuer_id == assignee_id:
+        raise ValueError("Выбери другого исполнителя.")
     if team_id == 0:
         await session.execute(
             insert(Team).values(id=0, name="Личные поручения").on_conflict_do_nothing()
@@ -224,11 +280,12 @@ async def create_assignment(
             assignment_id=item.id, actor_id=issuer_id, status=item.status.value
         )
     )
+    issuer_name = await participant_label(session, team_id, issuer_id)
     session.add(
         Notification(
             user_id=assignee_id,
             assignment_id=item.id,
-            body=f"Новое поручение №{item.id}\n{item.title}",
+            body=f"Новое поручение №{item.id}\nЗаказчик: {issuer_name}\n{item.title}",
         )
     )
     return item
@@ -269,11 +326,12 @@ async def assignment_message(
             )
         ).one()
     other = item.issuer_id if user_id == item.assignee_id else item.assignee_id
+    author_name = await participant_label(session, item.team_id, user_id)
     session.add(
         Notification(
             user_id=other,
             assignment_id=item.id,
-            body=f"Сообщение по поручению №{item.id}\n{body}",
+            body=f"Сообщение по поручению №{item.id}\n{author_name}\n{body}",
         )
     )
     return row

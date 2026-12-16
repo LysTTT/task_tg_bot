@@ -42,11 +42,15 @@ services:
     build: .
     env_file: .env
     environment:
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
     volumes:
       - ./logs:/app/logs
     depends_on:
+      redis:
+        condition: service_healthy
       migrate:
         condition: service_completed_successfully
       postgres:

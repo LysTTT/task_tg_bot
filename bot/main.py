@@ -21,9 +21,15 @@ async def main() -> None:
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
     bot = Bot(token=settings.bot_token.get_secret_value())
     dispatcher = create_dispatcher(settings, session_factory)
+    from bot.reply_navigation import ReplyRequestMiddleware
+
+    bot.session.middleware(ReplyRequestMiddleware(dispatcher["redis"]))
 
     logger.info("Запускаем Telegram-бота в режиме polling")
     log_cleanup = asyncio.create_task(clear_logs_monthly(log_file))
+    from bot.notifications import notification_worker
+
+    notifications = asyncio.create_task(notification_worker(bot, session_factory))
     try:
         await dispatcher.start_polling(
             bot,
@@ -32,6 +38,9 @@ async def main() -> None:
             close_bot_session=False,
         )
     finally:
+        notifications.cancel()
+        with suppress(asyncio.CancelledError):
+            await notifications
         log_cleanup.cancel()
         with suppress(asyncio.CancelledError):
             await log_cleanup

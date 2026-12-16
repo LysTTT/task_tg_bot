@@ -20,11 +20,15 @@ POLL_INTERVAL = 30
 
 
 async def run_scheduler(
-    bot: Bot, sessions: async_sessionmaker[AsyncSession], engine: AsyncEngine,
+    bot: Bot,
+    sessions: async_sessionmaker[AsyncSession],
+    engine: AsyncEngine,
     stop: asyncio.Event,
 ) -> None:
     async with engine.connect() as connection:
-        acquired = await connection.scalar(text("SELECT pg_try_advisory_lock(:key)"), {"key": SCHEDULER_LOCK_ID})
+        acquired = await connection.scalar(
+            text("SELECT pg_try_advisory_lock(:key)"), {"key": SCHEDULER_LOCK_ID}
+        )
         await connection.commit()
         if not acquired:
             logger.error("Другой экземпляр планировщика уже работает")
@@ -46,7 +50,9 @@ async def run_scheduler(
                     pass
         finally:
             with suppress(SQLAlchemyError):
-                await connection.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": SCHEDULER_LOCK_ID})
+                await connection.execute(
+                    text("SELECT pg_advisory_unlock(:key)"), {"key": SCHEDULER_LOCK_ID}
+                )
                 await connection.commit()
             logger.info("Планировщик остановлен")
 
@@ -57,6 +63,11 @@ async def main() -> None:
     engine = create_db_engine(settings)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     bot = Bot(token=settings.bot_token.get_secret_value())
+    from redis.asyncio import Redis
+    from bot.reply_navigation import ReplyRequestMiddleware
+
+    redis = Redis(host=settings.redis_host, port=settings.redis_port)
+    bot.session.middleware(ReplyRequestMiddleware(redis))
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for signum in (signal.SIGTERM, signal.SIGINT):
@@ -72,6 +83,7 @@ async def main() -> None:
         cleanup.cancel()
         with suppress(asyncio.CancelledError):
             await cleanup
+        await redis.aclose()
         await bot.session.close()
         await engine.dispose()
 

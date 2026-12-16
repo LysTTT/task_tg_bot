@@ -1,5 +1,7 @@
 import asyncio
 from datetime import UTC, datetime
+from pathlib import Path
+from urllib.parse import urlsplit, urlencode
 from contextlib import asynccontextmanager, suppress
 from hashlib import sha256
 import hmac
@@ -10,7 +12,7 @@ from time import time
 from aiogram import Bot
 from aiogram.types import Update
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, FileResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import ValidationError
 from redis.asyncio import Redis
@@ -30,6 +32,7 @@ from core.models import (
     TaskEvent,
     TaskStatus,
     Team,
+    TeamMember,
     User,
 )
 from core.services.admin import publish_terms, save_setting, settings_values
@@ -77,6 +80,10 @@ def create_app(settings=None, sessions=None):
             cleanup.cancel()
             with suppress(asyncio.CancelledError):
                 await cleanup
+            if app.state.notification_worker is not None:
+                app.state.notification_worker.cancel()
+                with suppress(asyncio.CancelledError):
+                    await app.state.notification_worker
             if app.state.dispatcher is not None:
                 await app.state.dispatcher.fsm.close()
                 await app.state.bot.session.close()
@@ -85,6 +92,7 @@ def create_app(settings=None, sessions=None):
                 app.state.dispatcher.sub_routers.clear()
                 app.state.dispatcher = None
                 app.state.bot = None
+                app.state.notification_worker = None
             await app.state.redis.aclose()
             if engine is not None:
                 await engine.dispose()
@@ -100,6 +108,7 @@ def create_app(settings=None, sessions=None):
     app.state.sessions = sessions
     app.state.dispatcher = None
     app.state.bot = None
+    app.state.notification_worker = None
     app.state.dispatcher_lock = asyncio.Lock()
     security = HTTPBasic(auto_error=False)
 
@@ -156,6 +165,12 @@ def create_app(settings=None, sessions=None):
             status_code=200 if database and cache else 503,
         )
 
+    @app.get("/admin.js")
+    async def admin_script():
+        return FileResponse(
+            Path(__file__).with_name("admin.js"), media_type="text/javascript"
+        )
+
     @app.get("/")
     async def root():
         return RedirectResponse("/admin")
@@ -166,12 +181,19 @@ def create_app(settings=None, sessions=None):
         view: str = "users",
         page: int = Query(1, ge=1, le=1000000),
         q: str = Query("", max_length=200),
+        field: str = Query("name", max_length=30),
+        team_id: int = Query(0, ge=0, lt=2**31),
         notice: str = Query("", max_length=100),
         actor=Depends(admin),
     ):
         if view not in TITLES:
             raise HTTPException(404, "Раздел не найден.")
         config = request.app.state.settings
+        if view == "requests":
+            from core.services.llm_requests import purge_old_requests
+
+            async with request.app.state.sessions.begin() as session:
+                await purge_old_requests(session)
         async with request.app.state.sessions() as session:
             counts = {
                 label: await session.scalar(select(func.count()).select_from(model))
@@ -192,22 +214,70 @@ def create_app(settings=None, sessions=None):
                 "audit": AdminAudit,
             }
             records = []
+            if view == "members":
+                records = list(
+                    (
+                        await session.execute(
+                            select(TeamMember, User)
+                            .join(User, User.telegram_id == TeamMember.user_id)
+                            .where(TeamMember.team_id == team_id)
+                            .order_by(TeamMember.user_id)
+                            .offset((page - 1) * 25)
+                            .limit(26)
+                        )
+                    ).all()
+                )
             if view in mapping:
                 model = mapping[view]
                 query = select(model)
-                if q and view == "users":
-                    query = query.where(
-                        or_(
-                            User.first_name.icontains(q, autoescape=True),
-                            User.username.icontains(q, autoescape=True),
+                fields = {
+                    "users": {
+                        "id": User.telegram_id,
+                        "name": User.first_name,
+                        "username": User.username,
+                    },
+                    "tasks": {
+                        "id": Task.id,
+                        "title": Task.title,
+                        "user_id": Task.user_id,
+                        "status": Task.status,
+                    },
+                    "teams": {
+                        "id": Team.id,
+                        "name": Team.name,
+                        "owner_id": Team.owner_id,
+                    },
+                    "assignments": {
+                        "id": Assignment.id,
+                        "title": Assignment.title,
+                        "issuer_id": Assignment.issuer_id,
+                        "assignee_id": Assignment.assignee_id,
+                    },
+                }
+                choices = fields.get(view, {})
+                if choices:
+                    if field not in choices:
+                        field = next(
+                            key
+                            for key in choices
+                            if key
+                            not in (
+                                "id",
+                                "user_id",
+                                "owner_id",
+                                "issuer_id",
+                                "assignee_id",
+                            )
                         )
-                    )
-                if q and view == "tasks":
-                    query = query.where(Task.title.icontains(q, autoescape=True))
-                if q and view == "assignments":
-                    query = query.where(Assignment.title.icontains(q, autoescape=True))
-                if q and view == "teams":
-                    query = query.where(Team.name.icontains(q, autoescape=True))
+                    if q:
+                        column = choices[field]
+                        from sqlalchemy import cast, Text
+
+                        query = query.where(
+                            cast(column, Text).startswith(q, autoescape=True)
+                            if field.endswith("id")
+                            else cast(column, Text).icontains(q, autoescape=True)
+                        )
                 order = User.telegram_id if view == "users" else model.id
                 records = list(
                     await session.scalars(
@@ -252,6 +322,8 @@ def create_app(settings=None, sessions=None):
             values=values,
             logs=logs,
             notice=notice,
+            field=field,
+            team_id=team_id,
         )
 
     @app.post("/admin/action")
@@ -331,6 +403,18 @@ def create_app(settings=None, sessions=None):
                                 task_id=task.id,
                                 status=TaskStatus.NEW,
                             )
+                elif operation == "member_position":
+                    member = await session.get(
+                        TeamMember,
+                        (int(data.get("team_id", "0")), int(target)),
+                        with_for_update=True,
+                    )
+                    if member is None:
+                        raise ValueError("Участник не найден.")
+                    position = str(data.get("position", "")).strip()
+                    if len(position) > 100:
+                        raise ValueError("Должность — до 100 символов.")
+                    member.position = position or None
                 elif operation == "delete_team":
                     number = int(target)
                     if not 0 < number < 2**31 or data.get("confirm") != "yes":
@@ -379,7 +463,15 @@ def create_app(settings=None, sessions=None):
                     else "Изменение конфликтует с текущими данными."
                 ),
             ) from None
-        return RedirectResponse("/admin?notice=Изменения+сохранены", status_code=303)
+        if request.headers.get("X-Requested-With") == "fetch":
+            return JSONResponse({"notice": "Изменения сохранены"})
+        previous = urlsplit(
+            str(data.get("return_to") or request.headers.get("referer", "/admin"))
+        )
+        target_url = "/admin"
+        if previous.path == "/admin" and previous.netloc in ("", request.url.netloc):
+            target_url += "?" + previous.query + "&notice=" + "Изменения+сохранены"
+        return RedirectResponse(target_url, status_code=303)
 
     @app.post("/telegram/webhook")
     async def telegram(request: Request):
@@ -407,6 +499,18 @@ def create_app(settings=None, sessions=None):
                     config, request.app.state.sessions
                 )
                 request.app.state.bot = Bot(token=config.bot_token.get_secret_value())
+                from bot.reply_navigation import ReplyRequestMiddleware
+
+                request.app.state.bot.session.middleware(
+                    ReplyRequestMiddleware(request.app.state.dispatcher["redis"])
+                )
+                from bot.notifications import notification_worker
+
+                request.app.state.notification_worker = asyncio.create_task(
+                    notification_worker(
+                        request.app.state.bot, request.app.state.sessions
+                    )
+                )
         await request.app.state.dispatcher.feed_webhook_update(
             request.app.state.bot, update
         )

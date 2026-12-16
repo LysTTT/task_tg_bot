@@ -16,6 +16,12 @@ from aiogram.types import (
 from sqlalchemy import or_, select
 
 from bot.menu import TEAM_BUTTONS, keyboard
+from bot.notifications import send_notifications
+from core.config import BotSettings
+from core.services.gemini import parse_task
+from core.services.llm_requests import record_parse_result
+from aiohttp import ClientError
+from time import perf_counter
 from core.models import (
     Assignment,
     AssignmentEvent,
@@ -38,6 +44,10 @@ from core.services.teams import (
     manage_member,
     membership,
     transition_assignment,
+    identity,
+    member_label,
+    participant_label,
+    verify_team_password,
 )
 
 router = Router()
@@ -118,8 +128,7 @@ async def team_list(message, sessions, user_id, *, choose=False, page=1):
         ]
         for team in teams[:10]
     ]
-    if choose:
-        rows.insert(0, [team_button("Личное поручение по Telegram ID", 0, "assign")])
+
     if len(teams) > 10:
         rows.append(
             [team_button("Дальше", 0, "pick_teams" if choose else "list", page + 1)]
@@ -141,30 +150,33 @@ async def recipients(message, sessions, user_id, team_id, page=1):
         await membership(session, user_id, team_id)
         users = (
             await session.scalars(
-                select(User)
-                .join(TeamMember, TeamMember.user_id == User.telegram_id)
-                .where(TeamMember.team_id == team_id)
-                .order_by(User.telegram_id)
+                select(TeamMember)
+                .where(
+                    TeamMember.team_id == team_id,
+                    TeamMember.user_id != user_id,
+                    TeamMember.first_name.is_not(None),
+                )
+                .order_by(TeamMember.first_name, TeamMember.user_id)
                 .offset((page - 1) * 10)
                 .limit(11)
             )
         ).all()
     rows = [
-        [
-            team_button(
-                f"{u.first_name[:35]} · {u.telegram_id}",
-                team_id,
-                "recipient",
-                u.telegram_id,
-            )
-        ]
-        for u in users[:10]
+        [team_button(member_label(member)[:100], team_id, "recipient", member.user_id)]
+        for member in users[:10]
     ]
     if len(users) > 10:
         rows.append([team_button("Дальше", team_id, "recipients", page + 1)])
     if page > 1:
         rows.append([team_button("Назад", team_id, "recipients", page - 1)])
-    await message.answer("Выбери исполнителя.", reply_markup=markup(rows))
+    await message.answer(
+        (
+            "Выбери исполнителя."
+            if users
+            else "Нет других участников с заполненным именем. Попроси участников открыть команду и заполнить профиль."
+        ),
+        reply_markup=markup(rows) if rows else keyboard("Команды"),
+    )
 
 
 @router.message(F.text.in_(TEAM_BUTTONS))
@@ -174,6 +186,7 @@ async def team_menu(
     state: FSMContext,
     session_factory,
     command: CommandObject | None = None,
+    settings: BotSettings | None = None,
 ):
     action = (
         TEAM_BUTTONS[message.text][0]
@@ -194,7 +207,15 @@ async def team_menu(
             message, state, "join", "Напиши номер команды и пароль через пробел."
         )
     elif action == "delegate":
-        await prompt(message, state, "delegate", "Напиши номер своей личной задачи.")
+        from bot.handlers.task_picker import open_task_picker
+
+        await open_task_picker(
+            message,
+            session_factory,
+            message.from_user.id,
+            "delegate",
+            settings=settings,
+        )
     elif action in ("list", "assign"):
         await team_list(
             message, session_factory, message.from_user.id, choose=action == "assign"
@@ -233,6 +254,23 @@ async def team_action(
                 page=data.user_id,
             )
             return
+        if data.team_id:
+            async with session_factory() as session:
+                current_team = await session.get(Team, data.team_id)
+                current_member = await membership(
+                    session, callback.from_user.id, data.team_id
+                )
+                needs_profile = not current_member.first_name or (
+                    current_team.require_last_name and not current_member.last_name
+                )
+            if needs_profile or data.action == "profile":
+                await state.update_data(
+                    profile_mode="edit",
+                    profile_team=data.team_id,
+                    profile_required_surname=current_team.require_last_name,
+                )
+                await profile_prompt(callback.message, state, "first")
+                return
         if data.action in ("assign", "recipients"):
             if data.action == "assign":
                 await state.update_data(assignment_key=uuid4().hex)
@@ -319,47 +357,106 @@ async def team_action(
                 )
                 await callback.message.answer("Изменения сохранены.")
                 return
+            if data.action == "surname":
+                if member.role != "admin":
+                    raise ValueError("Настройка доступна администратору.")
+                team.require_last_name = not team.require_last_name
+                await callback.message.answer(
+                    (
+                        "Фамилия теперь обязательна."
+                        if team.require_last_name
+                        else "Фамилия теперь необязательна."
+                    ),
+                    reply_markup=markup(
+                        [
+                            [
+                                team_button(
+                                    "Фамилия: "
+                                    + (
+                                        "обязательна"
+                                        if team.require_last_name
+                                        else "необязательна"
+                                    ),
+                                    team.id,
+                                    "surname",
+                                )
+                            ],
+                            [team_button("К команде", team.id, "show")],
+                        ]
+                    ),
+                )
+                return
+            if data.action == "position":
+                if member.role != "admin":
+                    raise ValueError("Должность назначает администратор.")
+                target = await membership(session, data.user_id, team.id)
+                await prompt(
+                    callback.message,
+                    state,
+                    "position",
+                    f"Напиши должность для {member_label(target)}. Чтобы убрать должность, отправь «без должности».",
+                    position_team=team.id,
+                    position_user=data.user_id,
+                )
+                return
             if data.action == "members":
                 if data.user_id > 1000000:
                     raise ValueError("Неверная страница.")
                 users = (
-                    await session.execute(
-                        select(User, TeamMember.role)
-                        .join(TeamMember, TeamMember.user_id == User.telegram_id)
+                    await session.scalars(
+                        select(TeamMember)
                         .where(TeamMember.team_id == team.id)
-                        .order_by(User.telegram_id)
+                        .order_by(TeamMember.first_name, TeamMember.user_id)
                         .offset(max(0, data.user_id - 1) * 10)
                         .limit(11)
                     )
                 ).all()
                 rows = []
-                lines = [f"Участники команды {team.id}"]
-                for user, role in users[:10]:
+                lines = [f"Участники команды {team.name}"]
+                for target in users[:10]:
+                    label = member_label(target)
                     lines.append(
-                        f"{user.first_name[:60]} · {user.telegram_id} · {'Администратор' if role == 'admin' else 'Участник'}"
+                        f"{label} · {'Администратор' if target.role == 'admin' else 'Участник'}"
                     )
-                    if member.role == "admin" and user.telegram_id != team.owner_id:
+                    if member.role == "admin":
                         rows.append(
                             [
                                 team_button(
-                                    f"Удалить {user.telegram_id}",
+                                    f"Должность: {label}"[:100],
                                     team.id,
-                                    "remove",
-                                    user.telegram_id,
+                                    "position",
+                                    target.user_id,
                                 )
                             ]
                         )
-                        if team.owner_id == callback.from_user.id:
+                        if target.user_id != team.owner_id:
                             rows.append(
                                 [
                                     team_button(
-                                        f"{'Снять администратора' if role=='admin' else 'Назначить администратором'} {user.telegram_id}",
+                                        f"Удалить: {label}"[:100],
                                         team.id,
-                                        "member" if role == "admin" else "admin",
-                                        user.telegram_id,
+                                        "remove",
+                                        target.user_id,
                                     )
                                 ]
                             )
+                            if team.owner_id == callback.from_user.id:
+                                rows.append(
+                                    [
+                                        team_button(
+                                            f"{'Снять администратора' if target.role == 'admin' else 'Назначить администратором'}: {label}"[
+                                                :100
+                                            ],
+                                            team.id,
+                                            (
+                                                "member"
+                                                if target.role == "admin"
+                                                else "admin"
+                                            ),
+                                            target.user_id,
+                                        )
+                                    ]
+                                )
                 page = data.user_id or 1
                 if len(users) > 10:
                     rows.append([team_button("Дальше", team.id, "members", page + 1)])
@@ -385,6 +482,22 @@ async def team_action(
                     )
                 ],
             ]
+            rows.append([team_button("Моё имя в команде", team.id, "profile")])
+            if member.role == "admin":
+                rows.append(
+                    [
+                        team_button(
+                            "Фамилия: "
+                            + (
+                                "обязательна"
+                                if team.require_last_name
+                                else "необязательна"
+                            ),
+                            team.id,
+                            "surname",
+                        )
+                    ]
+                )
             if team.owner_id == callback.from_user.id:
                 rows.append(
                     [
@@ -409,7 +522,11 @@ async def chosen_recipient(message, state, sessions, user_id, team_id, assignee_
         await finish_assignment(message, state, sessions, user_id)
     else:
         await prompt(
-            message, state, "title", "Напиши название поручения до 500 символов."
+            message,
+            state,
+            "title",
+            "Напиши поручение и срок одним сообщением. Например, «Подготовить отчёт завтра вечером». Можно без срока.",
+            assignment_original=None,
         )
 
 
@@ -426,10 +543,11 @@ async def finish_assignment(message, state, sessions, user_id, due_at=None):
             task_id=data.get("delegated_task"),
             creation_key=data.get("assignment_key"),
         )
+    await send_notifications(message.bot, sessions)
     await state.set_state(None)
     await state.update_data(delegated_task=None, assignment_key=None)
     await message.answer(
-        f"Поручение №{item.id} создано. Уведомление поставлено в очередь.",
+        f"Поручение №{item.id} создано.",
         reply_markup=markup(
             [[assignment_button("Открыть поручение", item.id, "open")]]
         ),
@@ -446,11 +564,14 @@ async def finish_assignment(message, state, sessions, user_id, due_at=None):
         "teams:title",
         "teams:deadline",
         "teams:rotate",
+        "teams:position",
     ),
     F.text,
     ~F.text.startswith("/"),
 )
-async def team_value(message: Message, state: FSMContext, session_factory, redis):
+async def team_value(
+    message: Message, state: FSMContext, session_factory, redis, settings: BotSettings
+):
     step = (await state.get_state()).split(":")[1]
     data = await state.get_data()
     text = message.text.strip()
@@ -466,20 +587,14 @@ async def team_value(message: Message, state: FSMContext, session_factory, redis
                 team_name=text,
             )
         elif step == "password":
-            async with session_factory.begin() as session:
-                team = await create_team(
-                    session,
-                    owner_id=message.from_user.id,
-                    name=data["team_name"],
-                    password=text,
-                )
-            await state.set_state(None)
-            await message.answer(
-                f"Команда создана. Номер {team.id}. Передай номер и пароль участникам.",
-                reply_markup=markup(
-                    [[team_button("Открыть команду", team.id, "show")]]
-                ),
+            if not 8 <= len(text) <= 128:
+                raise ValueError("Пароль — от 8 до 128 символов.")
+            await state.update_data(
+                profile_mode="create",
+                team_password=text,
+                profile_required_surname=False,
             )
+            await profile_prompt(message, state, "first")
         elif step == "join":
             count = await redis.eval(
                 "local n=redis.call('INCR',KEYS[1]); if n==1 then redis.call('EXPIRE',KEYS[1],600) end; return n",
@@ -489,15 +604,17 @@ async def team_value(message: Message, state: FSMContext, session_factory, redis
             if count > 5:
                 raise ValueError("Слишком много попыток. Попробуй через 10 минут.")
             number, password = text.split(maxsplit=1)
-            async with session_factory.begin() as session:
-                team = await join_team(
-                    session,
-                    user_id=message.from_user.id,
-                    team_id=positive_id(number, 2**31),
-                    password=password,
+            async with session_factory() as session:
+                team = await verify_team_password(
+                    session, positive_id(number, 2**31), password
                 )
-            await state.set_state(None)
-            await message.answer(f"Ты вступил в команду {team.id}.")
+            await state.update_data(
+                profile_mode="join",
+                profile_team=team.id,
+                team_password=password,
+                profile_required_surname=team.require_last_name,
+            )
+            await profile_prompt(message, state, "first")
         elif step == "delegate":
             from core.services.tasks import get_task
 
@@ -520,27 +637,85 @@ async def team_value(message: Message, state: FSMContext, session_factory, redis
                 positive_id(text),
             )
         elif step == "title":
-            if not 1 <= len(text) <= 500:
-                raise ValueError("Название — от 1 до 500 символов.")
-            await prompt(
-                message,
-                state,
-                "deadline",
-                "Напиши срок ГГГГ-ММ-ДД ЧЧ:ММ или «без срока».",
-                assignment_title=text,
-            )
-        elif step == "deadline":
             async with session_factory() as session:
                 user = await session.get(User, message.from_user.id)
-            due = (
-                None
-                if text.lower() == "без срока"
-                else datetime.strptime(text, "%Y-%m-%d %H:%M")
-                .replace(tzinfo=ZoneInfo(user.timezone))
-                .astimezone(UTC)
+            original = data.get("assignment_original")
+            source = (
+                f"Исходное поручение: {original}\nУточнение: {text}"
+                if original
+                else text
+            )
+            started = perf_counter()
+            try:
+                draft = await parse_task(
+                    settings,
+                    datetime.now(ZoneInfo(user.timezone)),
+                    user.timezone,
+                    text=source,
+                )
+            except (
+                ClientError,
+                TimeoutError,
+                ValueError,
+                KeyError,
+                IndexError,
+                TypeError,
+            ) as error:
+                await record_parse_result(
+                    session_factory,
+                    settings,
+                    user_id=user.telegram_id,
+                    from_voice=False,
+                    duration_ms=int((perf_counter() - started) * 1000),
+                    error_type=type(error).__name__,
+                    request_text=source,
+                    result_text=type(error).__name__,
+                )
+                await message.answer(
+                    "ИИ пока недоступен. Поручение не отправлено. Повтори текст, когда API будет доступен."
+                )
+                return
+            await record_parse_result(
+                session_factory,
+                settings,
+                user_id=user.telegram_id,
+                from_voice=False,
+                duration_ms=int((perf_counter() - started) * 1000),
+                request_text=source,
+                result_text=draft.model_dump_json(),
+            )
+            if draft.kind == "not_task":
+                await message.answer("Не нашёл поручения. Напиши, что нужно сделать.")
+                return
+            if draft.kind == "unclear_deadline":
+                await state.update_data(assignment_original=source)
+                await message.answer(
+                    "Уточни срок, например «завтра вечером» или «без срока»."
+                )
+                return
+            await state.update_data(
+                assignment_title=draft.title, assignment_original=None
             )
             await finish_assignment(
-                message, state, session_factory, message.from_user.id, due
+                message, state, session_factory, message.from_user.id, draft.due_at
+            )
+        elif step == "position":
+            position = None if text.lower() == "без должности" else text
+            if position and len(position) > 100:
+                raise ValueError("Должность — до 100 символов.")
+            async with session_factory.begin() as session:
+                actor = await membership(
+                    session, message.from_user.id, data["position_team"]
+                )
+                if actor.role != "admin":
+                    raise ValueError("Недостаточно прав.")
+                target = await membership(
+                    session, data["position_user"], data["position_team"]
+                )
+                target.position = position
+            await state.set_state(None)
+            await message.answer(
+                "Должность сохранена.", reply_markup=keyboard("Команды")
             )
         elif step == "rotate":
             if not 8 <= len(text) <= 128:
@@ -659,6 +834,8 @@ async def assignment_card(message, sessions, user_id, item_id):
                 )
             )
         user = await session.get(User, user_id)
+        issuer_name = await participant_label(session, item.team_id, item.issuer_id)
+        assignee_name = await participant_label(session, item.team_id, item.assignee_id)
         latest = await session.scalar(
             select(AssignmentMessage)
             .where(AssignmentMessage.assignment_id == item.id)
@@ -700,9 +877,10 @@ async def assignment_card(message, sessions, user_id, item_id):
     if user_id in (item.issuer_id, item.assignee_id):
         rows.append([assignment_button("Написать сообщение", item.id, "message")])
     rows.append([assignment_button("История обсуждения", item.id, "history")])
+    await send_notifications(message.bot, sessions)
     extra = f"\nПоследнее сообщение: {latest.body[:500]}" if latest else ""
     await message.answer(
-        f"Поручение №{item.id} · команда {item.team_id}\n{item.title}\nЗаказчик: {item.issuer_id}\nИсполнитель: {item.assignee_id}\n{LABELS[item.status]}\nСрок: {due}{extra}",
+        f"Поручение №{item.id} · команда {item.team_id}\n{item.title}\nЗаказчик: {issuer_name}\nИсполнитель: {assignee_name}\n{LABELS[item.status]}\nСрок: {due}{extra}",
         reply_markup=markup(rows),
     )
 
@@ -742,7 +920,7 @@ async def assignment_action(
             )
         elif data.action == "history":
             async with session_factory() as session:
-                await get_assignment(
+                item = await get_assignment(
                     session,
                     user_id=callback.from_user.id,
                     assignment_id=data.assignment_id,
@@ -756,6 +934,11 @@ async def assignment_action(
                         .limit(2)
                     )
                 ).all()
+                author_name = (
+                    await participant_label(session, item.team_id, notes[0].author_id)
+                    if notes
+                    else ""
+                )
             rows = [
                 [assignment_button("Открыть поручение", data.assignment_id, "open")]
             ]
@@ -777,7 +960,7 @@ async def assignment_action(
                 )
             await callback.message.answer(
                 (
-                    f"Сообщение от {notes[0].author_id}\n{notes[0].body}"
+                    f"Сообщение от {author_name}\n{notes[0].body}"
                     if notes
                     else "Обсуждение пусто."
                 ),
@@ -824,6 +1007,7 @@ async def assignment_note(message: Message, state: FSMContext, session_factory):
                     note=message.text,
                     message_id=message.message_id,
                 )
+        await send_notifications(message.bot, session_factory)
         await state.set_state(None)
         await assignment_card(
             message, session_factory, message.from_user.id, data["note_assignment"]
@@ -872,7 +1056,7 @@ async def select_inline_recipient(inline_query, session_factory):
             return
         mine = aliased(TeamMember)
         query = (
-            select(User, Team)
+            select(User, Team, TeamMember)
             .join(TeamMember, TeamMember.user_id == User.telegram_id)
             .join(Team, Team.id == TeamMember.team_id)
             .join(
@@ -882,13 +1066,17 @@ async def select_inline_recipient(inline_query, session_factory):
                 ),
             )
         )
+        query = query.where(
+            User.telegram_id != inline_query.from_user.id,
+            TeamMember.first_name.is_not(None),
+        )
         if inline_query.query.strip():
             query = query.where(
                 or_(
-                    User.first_name.icontains(
+                    TeamMember.first_name.icontains(
                         inline_query.query.strip(), autoescape=True
                     ),
-                    User.username.icontains(
+                    TeamMember.last_name.icontains(
                         inline_query.query.strip(), autoescape=True
                     ),
                 )
@@ -898,14 +1086,14 @@ async def select_inline_recipient(inline_query, session_factory):
         ).all()
     me = await inline_query.bot.me()
     articles = []
-    for user, team in users:
+    for user, team, member in users:
         articles.append(
             InlineQueryResultArticle(
                 id=f"{team.id}_{user.telegram_id}",
-                title=f"{user.first_name} · {team.name}"[:100],
-                description=f"Поручение участнику {user.telegram_id}",
+                title=f"{member_label(member)} · {team.name}"[:100],
+                description="Выдать поручение",
                 input_message_content=InputTextMessageContent(
-                    message_text=f"Исполнитель: {user.first_name}. Команда {team.id}."
+                    message_text=f"Исполнитель: {member_label(member)}. Команда {team.name}."
                 ),
                 reply_markup=markup(
                     [
@@ -920,3 +1108,116 @@ async def select_inline_recipient(inline_query, session_factory):
             )
         )
     await inline_query.answer(articles, is_personal=True, cache_time=5)
+
+
+async def profile_prompt(message, state, field):
+    await state.set_state("team_profile:" + field)
+    data = await state.get_data()
+    text = {
+        "first": "Как тебя зовут? Имя обязательно для участия в команде.",
+        "last": "Введи фамилию."
+        + (
+            " В этой команде она обязательна."
+            if data.get("profile_required_surname")
+            else " Её можно пропустить."
+        ),
+        "position": "Введи должность или пропусти этот шаг.",
+    }[field]
+    optional = field == "position" or (
+        field == "last" and not data.get("profile_required_surname")
+    )
+    rows = (
+        [[InlineKeyboardButton(text="Пропустить", callback_data="profile_skip")]]
+        if optional
+        else []
+    )
+    await message.answer(
+        text, reply_markup=markup(rows) if rows else keyboard("Команды")
+    )
+
+
+async def profile_value(message, state, sessions, user_id, value):
+    step = (await state.get_state() or "").removeprefix("team_profile:")
+    data = await state.get_data()
+    if step not in ("first", "last", "position"):
+        raise ValueError("Диалог устарел. Открой команду снова.")
+    if step == "first":
+        first, _, _ = identity(value)
+        await state.update_data(profile_first=first)
+        await profile_prompt(message, state, "last")
+        return
+    if step == "last":
+        if not value and data.get("profile_required_surname"):
+            raise ValueError("В этой команде фамилия обязательна.")
+        identity(data["profile_first"], value)
+        await state.update_data(profile_last=value)
+        await profile_prompt(message, state, "position")
+        return
+    first, last, position = identity(
+        data["profile_first"], data.get("profile_last"), value
+    )
+    async with sessions.begin() as session:
+        if data["profile_mode"] == "create":
+            team = await create_team(
+                session,
+                owner_id=user_id,
+                name=data["team_name"],
+                password=data["team_password"],
+            )
+            await session.flush()
+            member = await membership(session, user_id, team.id)
+            member.first_name, member.last_name, member.position = first, last, position
+        elif data["profile_mode"] == "join":
+            team = await join_team(
+                session,
+                user_id=user_id,
+                team_id=data["profile_team"],
+                password=data["team_password"],
+                first_name=first,
+                last_name=last,
+                position=position,
+            )
+        else:
+            team = await session.get(Team, data["profile_team"])
+            if team is None or (team.require_last_name and not last):
+                raise ValueError(
+                    "В команде требуется фамилия. Начни заполнение профиля заново."
+                )
+            member = await membership(session, user_id, team.id)
+            member.first_name, member.last_name, member.position = first, last, position
+    await state.set_state(None)
+    await state.update_data(team_password=None, profile_first=None, profile_last=None)
+    text = (
+        f"Команда создана. Номер {team.id}. Передай номер и пароль участникам."
+        if data["profile_mode"] == "create"
+        else f"Профиль в команде «{team.name}» сохранён."
+    )
+    await message.answer(
+        text, reply_markup=markup([[team_button("Открыть команду", team.id, "show")]])
+    )
+
+
+@router.message(
+    StateFilter("team_profile:first", "team_profile:last", "team_profile:position"),
+    F.text,
+    ~F.text.startswith("/"),
+)
+async def receive_profile(message: Message, state: FSMContext, session_factory):
+    try:
+        await profile_value(
+            message, state, session_factory, message.from_user.id, message.text.strip()
+        )
+    except ValueError as error:
+        await message.answer(str(error))
+
+
+@router.callback_query(F.data == "profile_skip")
+async def skip_profile(callback: CallbackQuery, state: FSMContext, session_factory):
+    await callback.answer()
+    try:
+        if isinstance(callback.message, Message):
+            await profile_value(
+                callback.message, state, session_factory, callback.from_user.id, None
+            )
+    except ValueError as error:
+        await callback.message.answer(str(error))

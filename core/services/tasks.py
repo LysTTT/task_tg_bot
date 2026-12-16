@@ -11,6 +11,7 @@ from core.services.recurrence import next_occurrence
 
 async def create_task(
     session: AsyncSession, *, user_id: int, title: str,
+    short_title: str | None = None,
     due_at: datetime | None = None, creation_key: str | None = None,
     recurrence: Recurrence | None = None, recurrence_day: int | None = None,
     recurrence_time: time | None = None,
@@ -29,7 +30,7 @@ async def create_task(
         recurrence_day = recurrence_day or local.day
         recurrence_time = recurrence_time or local.time()
     statement = insert(Task).values(
-        user_id=user_id, title=title, status=TaskStatus.NEW,
+        user_id=user_id, title=title, short_title=short_title, status=TaskStatus.NEW,
         due_at=due_at, creation_key=creation_key, recurrence=recurrence,
         recurrence_day=recurrence_day, recurrence_time=recurrence_time,
     ).on_conflict_do_nothing(constraint="uq_tasks_user_creation_key").returning(Task)
@@ -64,7 +65,7 @@ async def change_status(
                 now=datetime.now(UTC),
             )
             await create_task(
-                session, user_id=user_id, title=task.title, due_at=due_at,
+                session, user_id=user_id, title=task.title, short_title=task.short_title, due_at=due_at,
                 creation_key=f"recurrence:{task.id}", recurrence=task.recurrence,
                 recurrence_day=task.recurrence_day, recurrence_time=task.recurrence_time,
             )

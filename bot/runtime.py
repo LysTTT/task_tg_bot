@@ -3,8 +3,9 @@ from aiogram.fsm.storage.base import DefaultKeyBuilder
 from aiogram.fsm.storage.redis import RedisStorage
 from redis.asyncio import Redis
 
-from bot.handlers import drafts, menu, search, start, tasks, teams
+from bot.handlers import drafts, menu, search, start, tasks, teams, task_picker
 from bot.terms_middleware import TermsMiddleware
+from bot.reply_navigation import ReplyInputMiddleware
 
 
 class DuplicateUpdateMiddleware(BaseMiddleware):
@@ -36,12 +37,14 @@ def create_dispatcher(settings, sessions):
     )
     dispatcher.update.outer_middleware(DuplicateUpdateMiddleware())
     middleware = TermsMiddleware()
+    dispatcher.message.outer_middleware(ReplyInputMiddleware(dispatcher))
     dispatcher.message.outer_middleware(middleware)
     dispatcher.callback_query.outer_middleware(middleware)
     dispatcher.include_routers(
         start.router,
         menu.router,
         teams.router,
+        task_picker.router,
         tasks.router,
         search.router,
         drafts.router,
