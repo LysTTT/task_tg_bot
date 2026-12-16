@@ -262,7 +262,10 @@ async def handle_delete(
         reply = "Удаление отменено."
     await callback.answer()
     if isinstance(callback.message, Message):
-        await callback.message.edit_text(reply)
+        if callback.id.startswith("reply_"):
+            await callback.message.answer(reply, reply_markup=keyboard())
+        else:
+            await callback.message.edit_text(reply)
 
 
 @router.callback_query(AcceptTerms.filter(), F.message.chat.type == "private")

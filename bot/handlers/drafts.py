@@ -19,6 +19,7 @@ from aiogram.types import (
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from bot.handlers.tasks import RECURRENCES, card, keyboard
+from bot.menu import keyboard as menu_keyboard
 from core.config import BotSettings
 from core.models import Recurrence
 from core.services.gemini import TaskDraft, parse_task
@@ -98,6 +99,7 @@ async def prepare_draft(
         )
         nonce = uuid4().hex
         await state.update_data(
+            ai_input=None,
             ai_task={
                 "nonce": nonce,
                 "expires": time() + DRAFT_LIFETIME,
@@ -262,7 +264,6 @@ async def draft_voice(
         await state.set_state(None)
         await state.update_data(ai_input=None, ai_task={})
         logger.warning("Распознавание голосового отменено по таймауту")
-        from bot.menu import keyboard as menu_keyboard
 
         await callback.message.answer(
             "Не удалось распознать голосовое за 2 минуты. Распознавание отменено. Можно отправить новое голосовое или написать задачу текстом.",
@@ -349,7 +350,10 @@ async def discard(callback: CallbackQuery, state: FSMContext) -> None:
     await state.update_data(ai_task={}, ai_input=None)
     await callback.answer("Отменено.")
     if isinstance(callback.message, Message):
-        await callback.message.edit_reply_markup(reply_markup=None)
+        if callback.id.startswith("reply_"):
+            await callback.message.answer("Черновик отменён.", reply_markup=menu_keyboard())
+        else:
+            await callback.message.edit_reply_markup(reply_markup=None)
 
 
 @router.callback_query(F.data.startswith("save_ai:"))
